@@ -21,6 +21,7 @@ cd ~/lab && ansible all -m ping
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
+  - [Windows PowerShell 5.1 execution policy](#windows-powershell-51-execution-policy)
 - [Commands](#commands)
 - [Flags](#flags)
 - [Choosing an OS](#choosing-an-os)
@@ -88,12 +89,15 @@ Each piece exists for a reason:
 
 ## Quick start
 
-Open an elevated PowerShell in the folder containing `ansibox.ps1`:
+Open **Windows PowerShell** (`powershell.exe`) as Administrator and change to the AnsiBox folder. In Windows PowerShell 5.1, this command shows version `5.1` and edition `Desktop`.
 
 ```powershell
-# If scripts are blocked on your machine:
-Set-ExecutionPolicy -Scope Process Bypass
+$PSVersionTable | Select-Object PSVersion, PSEdition
+```
 
+Run AnsiBox from that folder.
+
+```powershell
 .\ansibox.ps1 start                 # asks for the OS, then builds control + 2 workers (3 nodes)
 .\ansibox.ps1 status                # see names, state, OS, IPs
 .\ansibox.ps1 ssh                   # shell on the control node
@@ -107,6 +111,22 @@ ansible all -m ping
 ansible-playbook site.yml           # installs a small package on the workers and says hello
 ```
 
+### Windows PowerShell 5.1 execution policy
+
+If you see `ansibox.ps1 cannot be loaded because running scripts is disabled on this system`, PowerShell blocked the script before AnsiBox started. On a personal PC, run the following in the same PowerShell window. The setting expires when you close the window.
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
+.\ansibox.ps1 start
+```
+
+If the script is still blocked, run `Get-ExecutionPolicy -List` and check the result.
+
+- If `MachinePolicy` or `UserPolicy` is set, it takes precedence over `Process`. Contact the administrator who manages the policy.
+- If the effective policy is `RemoteSigned` and PowerShell says the script is unsigned, verify that you trust the downloaded copy. Then run `Unblock-File -LiteralPath .\ansibox.ps1` and retry `.\ansibox.ps1 start`.
+
+[Microsoft documentation on execution policies](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1)
+
 ### How long does the first start take?
 
 The first `start` is dominated by the image download, so it depends mostly on your internet speed (then conversion, first boot and package installs). As a reference point, a full first run took about **8 minutes on a 30 Mbit/s connection**. The image is cached afterwards, so later starts are much faster.
@@ -115,7 +135,7 @@ The first `start` is dominated by the image download, so it depends mostly on yo
 
 | Command  | What it does                                                                       |
 | -------- | ---------------------------------------------------------------------------------- |
-| `start`  | Creates the lab if it doesn't exist; otherwise powers the existing VMs back on.    |
+| `start`  | Creates the lab, retries interrupted provisioning, or powers existing VMs back on. |
 | `stop`   | Gracefully shuts down all running lab VMs. Disks and data are kept.                |
 | `status` | Shows each VM's name, state, OS, IP, CPU count and memory.                         |
 | `ssh`    | Connects to a node over SSH (default: `control`).                                  |
@@ -137,11 +157,22 @@ The first `start` is dominated by the image download, so it depends mostly on yo
 
 `start` behaves like minikube's:
 
+- **Pending build** -> retries provisioning with the saved settings and keeps existing VMs and disks.
 - **No lab yet** -> builds everything.
 - **Lab exists, no `--nodes` flag** -> just powers the VMs on (and recreates the switch/NAT if the host lost them, e.g. after a reboot). Files in `~/lab` on the control node are left alone.
 - **Lab exists, `--nodes` passed** -> re-runs the build: existing VMs are kept and missing nodes are added (nodes are never removed). If you edited `inventory.ini`, `ansible.cfg` or `site.yml` in `~/lab`, **your files are kept**; when AnsiBox's generated version differs, it is saved next to yours as `<name>.new`.
 
-When `start` is about to create a new lab, it asks which OS to use (see [Choosing an OS](#choosing-an-os)). When it is about to create VMs, it also asks whether they should use **static** memory (fixed RAM, the default) or **dynamic** memory. Press Enter for the default, or pass `--distro` / `--memory-mode` to skip the questions. Both questions are skipped when there is no console to answer them (for example in CI), and the defaults are used. Neither is asked when `start` just powers on an existing lab.
+When `start` is about to create a new lab, it asks which OS to use (see [Choosing an OS](#choosing-an-os)). When it is about to create VMs, it also asks whether they should use **static** memory (fixed RAM, the default) or **dynamic** memory. Press Enter for the default, or pass `--distro` / `--memory-mode` to skip the questions. Both questions are skipped when there is no console to answer them (for example in CI), and the defaults are used. Neither is asked when `start` retries provisioning or powers on an existing lab.
+
+During provisioning, `start` waits for SSH and cloud-init, checks Python on the workers and Ansible on the control node, and installs the lab files. It reports cloud-init warnings by node. If a required step fails, `start` exits with code 1 and reports where to look.
+
+After addressing the problem, run `start` again in an Administrator PowerShell with the same profile and `LAB_HOME`. The retry uses the saved settings. Use `delete` for that profile if you want to discard the pending build and choose different settings.
+
+```powershell
+.\ansibox.ps1 start --profile demo --distro rhel --nodes 4 --memory 2g
+# After fixing a failure, retry the same build:
+.\ansibox.ps1 start --profile demo
+```
 
 ### `ssh`
 
@@ -267,6 +298,7 @@ ansible-lab\
   images\       cached OS images (qcow2) + the converted base VHDX of each OS
   vms\          one folder per VM (differencing disk, seed ISO)
   lab.distro    which OS this lab was built with (removed by delete)
+  lab.pending.json  settings for an interrupted build (removed on success or delete)
   lab_key       private SSH key for the lab (lab_key.pub = public key)
   known_hosts
 ```
@@ -298,7 +330,7 @@ Add-LocalGroupMember -Group (Get-LocalGroup -SID S-1-5-32-578) -Member $env:USER
 
 ## Built-in prerequisite checks
 
-Before any command except `help`, AnsiBox verifies that the machine is ready and stops with a short, readable message if it isn't. You never get a raw PowerShell stack trace.
+AnsiBox checks the prerequisites for each command and gives a short error with the next steps. If Windows PowerShell blocks the script before it starts, see [Windows PowerShell 5.1 execution policy](#windows-powershell-51-execution-policy).
 
 On a healthy machine these checks take about a second or two. The slower Windows feature query (is Hyper-V installed, is a restart pending, is this Windows Home) only runs when one of the quick checks fails, to explain why.
 
@@ -333,11 +365,11 @@ X AnsiBox must be run as Administrator (creating VMs, virtual switches and NAT r
 | `Another NAT already exists`                              | Windows allows one NAT. Remove it with `Remove-NetNat -Name '<name>'`, or reuse it via a matching `--subnet`/`--profile`.                                   |
 | `Subnet ... is already in use`                            | Choose a different `--subnet`.                                                                                                                              |
 | `Timed out waiting for SSH`                               | First boot can take 1-3 minutes (more on slow disks or networks). Check the VM console in Hyper-V Manager, and confirm the host adapter has the gateway IP. |
-| `Ansible is not installed on control yet`                 | The package install may have failed. On the control node run `sudo cloud-init status --long`. On AlmaLinux, make sure the VMs have at least 1024 MB.        |
+| `checking for ansible failed` or `checking for python3 failed` | Check `sudo cloud-init status --long` on the named VM. After fixing the guest, rerun `start` for the same profile. |
 | `is still sparse/compressed/encrypted`                    | Set `LAB_HOME` to a plain NTFS folder and retry.                                                                                                            |
 | `Checksum mismatch`                                       | The corrupt download is removed automatically; just re-run.                                                                                                 |
 | The first `start` is very slow                            | Almost always the image download. It depends on your connection and is only done once per OS.                                                               |
-| VM exists but on the wrong switch                         | Run `delete`, then `start` to rebuild it with a fixed IP.                                                                                                   |
+| VM exists but is on the wrong switch                    | Check the VM network adapter in Hyper-V Manager, then retry `start`. |
 | Host key warnings after rebuilding a VM                   | AnsiBox clears stale host keys for lab IPs automatically before connecting.                                                                                 |
 | Want a different OS in an existing lab                    | A lab keeps one OS. Run `delete`, then `start --distro <os>`.                                                                                               |
 

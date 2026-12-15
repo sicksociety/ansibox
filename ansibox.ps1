@@ -248,7 +248,7 @@ if ($null -ne $DistroFlag) { $DistroFlag = ConvertTo-DistroKey ([string]$DistroF
 
 # Memory mode for the VMs this run creates. The script default is stored first in
 # $DefaultMemoryMode; --memory-mode (or the question asked when VMs are created) overrides it
-# for this run only. Nothing is saved, so the next run starts from the default again.
+# for this build. An interrupted build keeps its settings until it finishes.
 $DefaultMemoryMode = 'static'
 $MemoryMode        = $DefaultMemoryMode
 $memoryModeFlag    = Get-Flag 'memory-mode' $null
@@ -288,7 +288,8 @@ $ImgDir     = "$LabPath\images"
 $VmDir      = "$LabPath\vms"
 $KeyPath    = "$LabPath\lab_key"
 $KnownHost  = "$LabPath\known_hosts"
-$DistroFile = "$LabPath\$Prefix.distro"     # remembers which OS this lab was built with
+$DistroFile = Join-Path $LabPath "$Prefix.distro"    # remembers which OS this lab was built with
+$PendingBuildFile = Join-Path $LabPath "$Prefix.pending.json"
 $LabUser    = 'ansible'
 
 # Filled in by Set-ActiveDistro once the OS of the lab is known (start only).
@@ -305,7 +306,8 @@ $BaseOpts  = @('-i', $KeyPath,
                '-o', 'StrictHostKeyChecking=accept-new',
                '-o', "UserKnownHostsFile=$KnownHost",
                '-o', 'LogLevel=ERROR')
-$BatchOpts = $BaseOpts + @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5')
+$BatchOpts = $BaseOpts + @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+                          '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3')
 
 # ------------------------------------------------------------------ helpers
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -453,8 +455,8 @@ function Show-CommandHelp([string]$Name) {
         'start' {
             Write-HelpTitle 'START'
             Write-HelpText @(
-                'Creates the lab the first time. If the lab already exists it powers the VMs on again',
-                'and, if Windows lost it (for example after a reboot), recreates the host network.',
+                'Creates the lab, resumes an interrupted build, or powers on an existing lab.',
+                'For an existing lab, start recreates the host network if Windows lost it.',
                 'Prints the total time when it is done.'
             )
             Write-HelpTitle 'USAGE'
@@ -468,7 +470,7 @@ function Show-CommandHelp([string]$Name) {
             Write-HelpRow '' 'A bare number is MB.' 22
             Write-HelpRow '--memory-mode <m>' 'static (default): fixed RAM per VM.' 22
             Write-HelpRow '' 'dynamic: Hyper-V resizes it between 512 MB and twice --memory.' 22
-            Write-HelpRow '' 'Asked when VMs are created if omitted. Never saved.' 22
+            Write-HelpRow '' 'Asked for new VMs. A pending build remembers the answer until it finishes.' 22
             Write-HelpRow '--cpus <n>' 'Virtual CPUs per VM: 1 to 8 (default 2).' 22
             Write-HelpRow '--disk-size <size>' 'Disk per VM: 4 to 200 GB (default 10g). Applied when the OS base image' 22
             Write-HelpRow '' 'is first prepared; to change it later use: delete --purge.' 22
@@ -481,8 +483,10 @@ function Show-CommandHelp([string]$Name) {
                 '  existing VMs keep their settings.',
                 '- Files you edited in ~/lab on the control node are kept. If a generated file',
                 '  differs from yours, the new version is saved next to it as <name>.new.',
-                '- Creating a lab, or repairing the host network, needs Administrator.',
-                '  Resuming a healthy lab needs Administrator or Hyper-V Administrators membership.'
+                '- Provisioning or repairing the host network needs Administrator.',
+                '  Powering on a provisioned lab needs Administrator or Hyper-V Administrators membership.',
+                '- Provisioning errors exit with code 1. Fix the reported problem and run start again',
+                '  for the same profile. The retry uses the saved settings and keeps existing VMs.'
             )
             Write-HelpTitle 'EXAMPLES'
             Write-HelpExample 'start'
@@ -491,6 +495,7 @@ function Show-CommandHelp([string]$Name) {
             Write-HelpExample 'start --memory-mode dynamic'
             Write-HelpExample 'start --subnet 10.77.5.0/24'
             Write-HelpExample 'start --nodes 5' 'add nodes to an existing lab'
+            Write-HelpExample 'start --profile demo' 'retry a pending build for the demo profile'
         }
         'status' {
             Write-HelpTitle 'STATUS'
@@ -546,8 +551,8 @@ function Show-CommandHelp([string]$Name) {
             Write-HelpTitle 'DELETE'
             Write-HelpText @(
                 'Removes the lab: its VMs and disks, the virtual switch and the NAT network, and the',
-                'remembered OS choice. The SSH key and the downloaded OS images are kept, so the next',
-                'start is faster. Asks for confirmation. Prints the total time when it is done.'
+                'remembered OS choice or pending build. The SSH key and downloaded OS images are kept,',
+                'so the next start is faster. Asks for confirmation and prints the total time.'
             )
             Write-HelpTitle 'USAGE'
             Write-HelpText '.\ansibox.ps1 delete [--purge] [--force]'
@@ -672,7 +677,7 @@ function Read-DistroChoice {
 #   - --memory-mode on the command line wins: nothing is asked.
 #   - Otherwise the user is asked; just pressing Enter keeps the script default.
 #   - With nobody to ask (input redirected, CI) the default is used.
-# The answer lives in $MemoryMode for this run only. It is never saved.
+# A pending build saves the answer so retrying uses the same settings.
 function Read-MemoryMode {
     if ($Flags.ContainsKey('memory-mode')) { return $MemoryMode }
     if (-not (Test-CanAsk)) { return $DefaultMemoryMode }
@@ -707,7 +712,8 @@ function Get-LabDistroKey {
 
 function Save-DistroChoice {
     New-Item -ItemType Directory -Force $LabPath | Out-Null
-    [IO.File]::WriteAllText($DistroFile, $DistroKey, (New-Object Text.UTF8Encoding($false)))
+    $path = Join-Path (Get-Item -LiteralPath $LabPath).FullName "$Prefix.distro"
+    [IO.File]::WriteAllText($path, $DistroKey, (New-Object Text.UTF8Encoding($false)))
 }
 
 function Set-ActiveDistro([string]$Key) {
@@ -730,6 +736,100 @@ function Resolve-Distro {
     }
     if ($DistroFlag) { return $DistroFlag }
     return (Read-DistroChoice)
+}
+
+# ------------------------------------------------------ provisioning recovery
+function Get-BuildSettings {
+    return [ordered]@{
+        version       = 1
+        distro        = $DistroKey
+        nodes         = $Nodes
+        subnet        = $Subnet
+        dns           = $Dns -join ','
+        cpus          = $Cpus
+        memory        = $MemoryMB
+        'memory-mode' = $MemoryMode
+        'disk-size'   = $DiskGB
+    }
+}
+
+function Read-PendingBuild {
+    if (-not (Test-Path -LiteralPath $PendingBuildFile)) { return $null }
+
+    try {
+        $saved = Get-Content -LiteralPath $PendingBuildFile -Raw | ConvertFrom-Json
+        if ($saved -isnot [pscustomobject] -or $saved.version -ne 1) { throw 'Unsupported record format.' }
+        $settings = [ordered]@{ version = 1 }
+        foreach ($flag in @('distro', 'nodes', 'subnet', 'dns', 'cpus', 'memory', 'memory-mode', 'disk-size')) {
+            if (-not $saved.PSObject.Properties[$flag]) { throw "Missing setting '$flag'." }
+            $settings[$flag] = $saved.$flag
+        }
+        if ($settings.distro -isnot [string] -or -not $Distros.Contains($settings.distro) -or
+            $settings.subnet -isnot [string] -or $settings.subnet -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}$' -or
+            $settings.dns -isnot [string] -or
+            $settings['memory-mode'] -notin @('static', 'dynamic')) {
+            throw 'Invalid saved distro, network, DNS or memory mode.'
+        }
+        foreach ($flag in @('nodes', 'cpus', 'memory', 'disk-size')) {
+            $settings[$flag] = ConvertTo-Int ([string]$settings[$flag]) $flag
+        }
+        Assert-Range 'nodes' $settings.nodes 2 11
+        Assert-Range 'cpus' $settings.cpus 1 8
+        Assert-Range 'memory' $settings.memory 512 16384 'MB'
+        Assert-Range 'disk-size' $settings['disk-size'] 4 200 'GB'
+        return $settings
+    } catch {
+        throw "Cannot read pending build '$PendingBuildFile'. Fix the record or run delete for this profile. $($_.Exception.Message)"
+    }
+}
+
+function Save-PendingBuild {
+    New-Item -ItemType Directory -Force -Path $LabPath | Out-Null
+    $path = Join-Path (Get-Item -LiteralPath $LabPath).FullName "$Prefix.pending.json"
+    $tmp = "$path.tmp"
+    try {
+        $json = Get-BuildSettings | ConvertTo-Json
+        [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::Move($tmp, $path)
+    } finally {
+        if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+    }
+}
+
+function Restore-BuildSettings($Saved) {
+    $requested = Get-BuildSettings
+    $requested.distro = $DistroFlag
+    foreach ($flag in $Saved.Keys) {
+        if ($Flags.ContainsKey($flag) -and $Saved[$flag] -ne $requested[$flag]) {
+            throw "Pending build uses --$flag '$($Saved[$flag])'. Retry start for this profile without that flag, or use delete to discard the pending build."
+        }
+    }
+    Set-ActiveDistro $Saved.distro
+    $script:Nodes = $Saved.nodes
+    $script:Workers = $Nodes - 1
+    $script:Subnet = $Saved.subnet
+    $script:GatewayIp = "$Subnet.1"
+    $script:Dns = [string[]]@($Saved.dns -split ',' | Where-Object { $_ })
+    $script:Cpus = $Saved.cpus
+    $script:MemoryMB = $Saved.memory
+    $script:MemoryMode = $Saved['memory-mode']
+    $script:DynMaxMB = [math]::Min(16384, $MemoryMB * 2)
+    $script:DiskGB = $Saved['disk-size']
+}
+
+# Elevated builds and deletes share host resources even across profiles and LAB_HOME paths.
+function Invoke-WithProvisioningLock([scriptblock]$Action) {
+    $mutex = [Threading.Mutex]::new($false, 'Global\AnsiBox.Provisioning')
+    $acquired = $false
+    try {
+        try { $acquired = $mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired) { throw 'Another AnsiBox start or delete is in progress on this host. Retry after it finishes.' }
+        & $Action
+    } finally {
+        if ($acquired) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }
 
 # ------------------------------------------------------ prerequisite checks
@@ -1014,13 +1114,23 @@ function Get-QemuImg {
 }
 
 function Initialize-SshKey {
-    if (Test-Path $KeyPath) { return }
+    $publicKeyPath = "$KeyPath.pub"
+    if (Test-Path -LiteralPath $KeyPath) {
+        if (-not (Test-Path -LiteralPath $publicKeyPath)) {
+            Write-Step 'Restoring the missing lab public key'
+            $publicKey = & ssh-keygen -y -f $KeyPath
+            if ($LASTEXITCODE -ne 0 -or -not $publicKey) { throw 'Could not read the lab private key with ssh-keygen.' }
+            Set-Content -LiteralPath $publicKeyPath -Value $publicKey -Encoding Ascii
+        }
+        return
+    }
     Write-Step 'Generating lab SSH key'
     New-Item -ItemType Directory -Force $LabPath | Out-Null
-    # Start-Process keeps the empty passphrase argument intact on PS 5.1 and 7
-    Start-Process -FilePath 'ssh-keygen' -Wait -NoNewWindow `
+    # Start-Process keeps the empty passphrase argument intact on PS 5.1 and 7.
+    $process = Start-Process -FilePath 'ssh-keygen' -Wait -NoNewWindow -PassThru `
         -ArgumentList ('-t ed25519 -q -C ansible-lab -f "{0}" -N ""' -f $KeyPath)
-    if (-not (Test-Path $KeyPath)) { throw 'ssh-keygen failed.' }
+    if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $KeyPath) -or
+        -not (Test-Path -LiteralPath $publicKeyPath)) { throw 'ssh-keygen failed.' }
 }
 
 # qemu-img on Windows writes the VHDX as an NTFS *sparse* file. Hyper-V refuses to
@@ -1216,64 +1326,68 @@ function New-NetworkConfig([string]$Ip, [string]$Mac) {
 }
 
 function New-LabVm([string]$Name, [bool]$IsControl) {
-    if (Get-VM -Name $Name -ErrorAction SilentlyContinue) {
+    $dir = Join-Path $VmDir $Name
+    $configuring = Join-Path $dir '.configuring'
+    $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
+    if ($vm -and -not (Test-Path -LiteralPath $configuring)) {
         $sn = (Get-VMNetworkAdapter -VMName $Name | Select-Object -First 1).SwitchName
         if ($sn -ne $SwitchName) {
-            Write-Warn2 "$Name exists but is on switch '$sn' (expected '$SwitchName'). Run '.\ansibox.ps1 delete' and then 'start' to rebuild it with a fixed IP."
-        } else {
-            Write-Warn2 "$Name already exists - keeping it"
+            throw "$Name is on switch '$sn' (expected '$SwitchName'). Check its network adapter in Hyper-V Manager."
         }
+        Write-Warn2 "$Name already exists - keeping it"
         return
     }
-    Write-Step "Creating $Name ($(Get-LabIp $Name))"
-    $dir = "$VmDir\$Name"
-    # No VM with this name exists (checked above), so a folder here is a leftover of an
-    # earlier failed run. Start clean, otherwise New-VHD fails with "file already exists".
-    if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
-    New-Item -ItemType Directory -Force $dir | Out-Null
 
-    try {
-        $ip   = Get-LabIp  $Name
-        $mac  = Get-LabMac $Name
-        $pub  = (Get-Content "$KeyPath.pub" -Raw).Trim()
-        $ud   = New-UserData -HostName $Name -IsControl $IsControl -PubKey $pub
-        $md   = "instance-id: $Name-$([guid]::NewGuid().ToString('N').Substring(0,8))`nlocal-hostname: $Name`n"
-        $nc   = New-NetworkConfig -Ip $ip -Mac $mac
-        $iso  = New-SeedIso -Dir $dir -UserData $ud -MetaData $md -NetworkConfig $nc
+    if (-not $vm) {
+        Write-Step "Creating $Name ($(Get-LabIp $Name))"
+        # A failure before VM registration can leave seed and disk files behind.
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $dir = (Get-Item -LiteralPath $dir).FullName
+        $ip  = Get-LabIp $Name
+        $mac = Get-LabMac $Name
+        $pub = (Get-Content "$KeyPath.pub" -Raw).Trim()
+        $ud  = New-UserData -HostName $Name -IsControl $IsControl -PubKey $pub
+        $md  = "instance-id: $Name-$([guid]::NewGuid().ToString('N').Substring(0,8))`nlocal-hostname: $Name`n"
+        $nc  = New-NetworkConfig -Ip $ip -Mac $mac
+        $iso = New-SeedIso -Dir $dir -UserData $ud -MetaData $md -NetworkConfig $nc
 
-        $disk = "$dir\disk.vhdx"
+        $disk = Join-Path $dir 'disk.vhdx'
         New-VHD -Path $disk -ParentPath $BaseVhdx -Differencing | Out-Null
+        # Commit the marker before registration so an interrupted configuration can be resumed.
+        New-Item -ItemType File -Path $configuring | Out-Null
+        $vm = New-VM -Name $Name -Generation 2 -MemoryStartupBytes ($MemoryMB * 1MB) `
+                     -VHDPath $disk -SwitchName $SwitchName -Path $VmDir
+    } else {
+        Write-Step "Finishing VM configuration for $Name"
+        $dir = (Get-Item -LiteralPath $dir).FullName
+        $disk = Join-Path $dir 'disk.vhdx'
+        $iso = Join-Path $dir 'seed.iso'
+    }
 
-        New-VM -Name $Name -Generation 2 -MemoryStartupBytes ($MemoryMB * 1MB) `
-               -VHDPath $disk -SwitchName $SwitchName -Path $VmDir | Out-Null
-        Set-VM -Name $Name -ProcessorCount $Cpus -AutomaticStopAction ShutDown
-        # Memory mode (static or dynamic) was chosen once for this run - see Read-MemoryMode.
-        if ($MemoryMode -eq 'dynamic') {
-            Set-VMMemory -VMName $Name -DynamicMemoryEnabled $true `
-                         -MinimumBytes ($DynMinMB * 1MB) -StartupBytes ($MemoryMB * 1MB) -MaximumBytes ($DynMaxMB * 1MB)
-        } else {
-            Set-VMMemory -VMName $Name -DynamicMemoryEnabled $false
-        }
-        Set-VMNetworkAdapter -VMName $Name -StaticMacAddress $mac
-        Set-VMFirmware -VMName $Name -EnableSecureBoot Off
+    $bootDisk = Get-VMHardDiskDrive -VMName $Name | Where-Object Path -eq $disk
+    if (-not $bootDisk -or $vm.State -ne 'Off') {
+        throw "$Name must be off and have its AnsiBox boot disk attached. Check the VM in Hyper-V Manager."
+    }
+    $nic = Get-VMNetworkAdapter -VMName $Name | Select-Object -First 1
+    if ($nic.SwitchName -ne $SwitchName) {
+        throw "$Name is on switch '$($nic.SwitchName)' (expected '$SwitchName'). Check its network adapter in Hyper-V Manager."
+    }
+    Set-VM -Name $Name -ProcessorCount $Cpus -AutomaticStopAction ShutDown
+    if ($MemoryMode -eq 'dynamic') {
+        Set-VMMemory -VMName $Name -DynamicMemoryEnabled $true `
+                     -MinimumBytes ($DynMinMB * 1MB) -StartupBytes ($MemoryMB * 1MB) -MaximumBytes ($DynMaxMB * 1MB)
+    } else {
+        Set-VMMemory -VMName $Name -DynamicMemoryEnabled $false
+    }
+    Set-VMNetworkAdapter -VMName $Name -StaticMacAddress (Get-LabMac $Name)
+    if (-not (Test-Path -LiteralPath $iso -PathType Leaf)) { throw "Seed ISO '$iso' is missing." }
+    Set-VMFirmware -VMName $Name -EnableSecureBoot Off
+    if (-not (Get-VMDvdDrive -VMName $Name | Where-Object Path -eq $iso)) {
         Add-VMDvdDrive -VMName $Name -Path $iso
-        Set-VMFirmware -VMName $Name -FirstBootDevice (Get-VMHardDiskDrive -VMName $Name)
     }
-    catch {
-        # Roll back: a half-built VM (e.g. without its seed ISO) would be "kept" on the next
-        # run and never get its IP. Remove the VM and its folder, then report the real error.
-        $err = $_
-        Write-Warn2 "Creating $Name failed - rolling back"
-        try {
-            $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
-            if ($vm) {
-                if ($vm.State -ne 'Off') { Stop-VM -Name $Name -TurnOff -Force -ErrorAction SilentlyContinue }
-                Remove-VM -Name $Name -Force -ErrorAction SilentlyContinue
-            }
-        } catch { }
-        Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
-        throw $err
-    }
+    Set-VMFirmware -VMName $Name -FirstBootDevice $bootDisk
+    Remove-Item -LiteralPath $configuring -Force
 }
 
 # The same IP can come back with a new host key after destroy/up of a single VM.
@@ -1283,68 +1397,89 @@ function Clear-KnownHost([string]$Ip) {
     if (Test-Path $KnownHost) { & ssh-keygen -R $Ip -f $KnownHost *>$null }
 }
 
-function Wait-Ssh([string]$Ip, [int]$TimeoutSec = 300) {
+function Wait-Ssh([string]$Name, [string]$Ip, [int]$TimeoutSec = 300) {
     $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
         & ssh @BatchOpts "$LabUser@$Ip" 'true' 2>$null
         if ($LASTEXITCODE -eq 0) { return }
         Start-Sleep -Seconds 5
     }
-    throw "Timed out waiting for SSH on $Ip."
+    throw "${Name}: timed out waiting for SSH on $Ip. Check the VM console in Hyper-V Manager or run: Get-VM -Name $Name"
 }
 
 function Invoke-Remote([string]$Ip, [string]$Cmd) {
     $ErrorActionPreference = 'Continue'
-    & ssh @BatchOpts "$LabUser@$Ip" $Cmd
-    return $LASTEXITCODE
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = & ssh @BatchOpts "$LabUser@$Ip" $Cmd
+    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = @($output) }
 }
 
-function Copy-ToRemote([string]$Ip, [string]$Local, [string]$Remote) {
+# Stage each upload beside its destination so retries never mistake a partial upload for an edit.
+function Copy-ToRemote([string]$Ip, [string]$Local, [string]$Remote, [switch]$KeepExisting) {
     $ErrorActionPreference = 'Continue'
-    & scp @BatchOpts $Local "${LabUser}@${Ip}:$Remote" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "scp of $Local failed." }
-}
+    $PSNativeCommandUseErrorActionPreference = $false
+    $result = Invoke-Remote $Ip "mktemp -- $Remote.XXXXXXXX"
+    $staging = $result.Output -join ''
+    if ($result.ExitCode -ne 0 -or $staging -cnotmatch ('^' + [regex]::Escape($Remote) + '\.[a-zA-Z0-9]{8}$')) {
+        throw "Could not stage the upload of $Remote (exit $($result.ExitCode))."
+    }
 
-# SSH answers as soon as cloud-init has created the user and key, which is BEFORE its package
-# stage (hyperv-daemons, ansible) finishes. Until then the package manager holds its lock
-# (apt/dpkg or dnf), so a playbook run right after 'start' could fail. Block until cloud-init
-# is done, with an upper limit.
-function Wait-CloudInit([string]$Name, [string]$Ip, [int]$TimeoutSec = 900) {
-    $rc = Invoke-Remote $Ip "timeout $TimeoutSec cloud-init status --wait >/dev/null 2>&1"
-    # 0 = done, 2 = done with recoverable warnings (not worth alarming anyone about)
-    if ($rc -eq 0 -or $rc -eq 2) { return }
-    if ($rc -eq 124) {
-        Write-Warn2 "${Name}: cloud-init still running after $TimeoutSec s. Check with: sudo cloud-init status --long"
-    } else {
-        Write-Warn2 "${Name}: cloud-init reported errors (exit $rc). Check with: sudo cloud-init status --long"
+    try {
+        & scp @BatchOpts $Local "${LabUser}@${Ip}:$staging" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Uploading $Remote failed (scp exit $LASTEXITCODE)." }
+
+        $publish = if ($KeepExisting) { "ln -T -- $staging $Remote" } else { "mv -fT -- $staging $Remote" }
+        if ($Remote -eq '.ssh/id_ed25519') { $publish = "chmod 600 $staging && $publish" }
+        $result = Invoke-Remote $Ip $publish
+        if ($result.ExitCode -ne 0) { throw "Publishing $Remote failed (exit $($result.ExitCode))." }
+    } finally {
+        $null = Invoke-Remote $Ip "rm -f -- $staging"
     }
 }
 
-# Push a generated file to ~/lab on the control node WITHOUT clobbering the user's edits:
-#   - missing        -> copy it
-#   - identical      -> nothing to do
-#   - exists, differs -> keep the user's file, save ours next to it as <name>.new and say so
+# SSH may be available while cloud-init is still installing packages.
+function Wait-CloudInit([string]$Name, [string]$Ip, [int]$TimeoutSec = 900) {
+    $result = Invoke-Remote $Ip "timeout $TimeoutSec cloud-init status --wait"
+    switch ($result.ExitCode) {
+        0   { Write-Ok "$Name  cloud-init done" }
+        2   { Write-Warn2 "${Name}: cloud-init completed with warnings. Check: sudo cloud-init status --long" }
+        124 { throw "${Name}: cloud-init timed out after $TimeoutSec s. Check: sudo cloud-init status --long" }
+        default { throw "${Name}: cloud-init readiness check failed (exit $($result.ExitCode)). Check: sudo cloud-init status --long" }
+    }
+}
+
+function Assert-GuestCommand([string]$Name, [string]$Ip, [string]$Command) {
+    $result = Invoke-Remote $Ip "command -v $Command"
+    if ($result.ExitCode -ne 0) {
+        throw "${Name}: checking for $Command failed (exit $($result.ExitCode)). Check: sudo cloud-init status --long"
+    }
+}
+
 function Send-LabFile([string]$Ip, [string]$LocalPath, [string]$RemoteName) {
-    $ErrorActionPreference = 'Continue'
     $remote = "lab/$RemoteName"
-    if ((Invoke-Remote $Ip "test -e $remote") -ne 0) {
-        Copy-ToRemote $Ip $LocalPath $remote
+    $result = Invoke-Remote $Ip "test -e $remote || test -L $remote"
+    if ($result.ExitCode -eq 1) {
+        Copy-ToRemote $Ip $LocalPath $remote -KeepExisting
         return
     }
-    $localHash  = (Get-FileHash $LocalPath -Algorithm SHA256).Hash.ToLower()
-    $remoteOut  = & ssh @BatchOpts "$LabUser@$Ip" "sha256sum $remote" 2>$null
-    $remoteHash = if ($LASTEXITCODE -eq 0 -and $remoteOut) { (([string]($remoteOut | Select-Object -First 1)) -split '\s+')[0].ToLower() } else { '' }
-    if ($remoteHash -eq $localHash) { return }
+    if ($result.ExitCode -ne 0) { throw "Checking $remote failed (exit $($result.ExitCode))." }
+
+    $localHash = (Get-FileHash $LocalPath -Algorithm SHA256).Hash
+    $result = Invoke-Remote $Ip "sha256sum -- $remote"
+    if ($result.ExitCode -ne 0 -or ($result.Output -join '') -notmatch '^([0-9a-f]{64})\s') {
+        throw "Reading the checksum of $remote failed (exit $($result.ExitCode))."
+    }
+    if ($Matches[1] -eq $localHash) { return }
+
     Copy-ToRemote $Ip $LocalPath "$remote.new"
     Write-Warn2 "~/lab/$RemoteName already exists and differs - kept yours, new version saved as ~/lab/$RemoteName.new"
 }
 
 function Set-ControlNode([string]$ControlIp, [hashtable]$WorkerIps, [string]$ControlName) {
     Write-Step 'Configuring the control node'
-    if ((Invoke-Remote $ControlIp 'command -v ansible >/dev/null') -ne 0) {
-        Write-Warn2 'Ansible is not installed on control yet (the package install may have failed). Check: sudo cloud-init status --long'
-    }
+    Assert-GuestCommand $ControlName $ControlIp 'ansible'
 
     $inv = @("[control]", "$ControlName ansible_connection=local", "", "[nodes]")
     foreach ($n in ($WorkerIps.Keys | Sort-Object)) { $inv += "$n ansible_host=$($WorkerIps[$n])" }
@@ -1369,21 +1504,29 @@ function Set-ControlNode([string]$ControlIp, [hashtable]$WorkerIps, [string]$Con
         '        msg: "Hello from {{ inventory_hostname }} ({{ ansible_distribution }} {{ ansible_distribution_version }})"'
     )
 
-    $tmp = "$LabPath\push"
-    New-Item -ItemType Directory -Force $tmp | Out-Null
-    $utf8 = New-Object Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText("$tmp\inventory.ini", (($inv  -join "`n") + "`n"), $utf8)
-    [IO.File]::WriteAllText("$tmp\ansible.cfg",   (($cfg  -join "`n") + "`n"), $utf8)
-    [IO.File]::WriteAllText("$tmp\site.yml",      (($play -join "`n") + "`n"), $utf8)
+    $tmp = Join-Path $LabPath "push-$([guid]::NewGuid().ToString('N'))"
+    try {
+        New-Item -ItemType Directory -Path $tmp | Out-Null
+        $utf8 = New-Object Text.UTF8Encoding($false)
+        $tmpPath = (Get-Item -LiteralPath $tmp).FullName
+        $inventory = Join-Path $tmpPath 'inventory.ini'
+        $config = Join-Path $tmpPath 'ansible.cfg'
+        $playbook = Join-Path $tmpPath 'site.yml'
+        [IO.File]::WriteAllText($inventory, (($inv -join "`n") + "`n"), $utf8)
+        [IO.File]::WriteAllText($config, (($cfg -join "`n") + "`n"), $utf8)
+        [IO.File]::WriteAllText($playbook, (($play -join "`n") + "`n"), $utf8)
 
-    [void](Invoke-Remote $ControlIp 'mkdir -p ~/lab ~/.ssh')
-    Copy-ToRemote $ControlIp $KeyPath           '.ssh/id_ed25519'
-    # The private key is always (re)pushed - it never changes. The lab files are not overwritten.
-    Send-LabFile $ControlIp "$tmp\inventory.ini" 'inventory.ini'
-    Send-LabFile $ControlIp "$tmp\ansible.cfg"   'ansible.cfg'
-    Send-LabFile $ControlIp "$tmp\site.yml"      'site.yml'
-    [void](Invoke-Remote $ControlIp 'chmod 600 ~/.ssh/id_ed25519')
-    Remove-Item $tmp -Recurse -Force
+        $result = Invoke-Remote $ControlIp 'mkdir -p ~/lab ~/.ssh && chmod 700 ~/.ssh'
+        if ($result.ExitCode -ne 0) { throw "Preparing ~/lab and ~/.ssh failed (exit $($result.ExitCode))." }
+        Copy-ToRemote $ControlIp $KeyPath '.ssh/id_ed25519'
+        Send-LabFile $ControlIp $inventory 'inventory.ini'
+        Send-LabFile $ControlIp $config 'ansible.cfg'
+        Send-LabFile $ControlIp $playbook 'site.yml'
+    } catch {
+        throw "${ControlName}: control-node setup failed. $($_.Exception.Message) Check on the control node: df -h ~ && ls -ld ~/lab ~/.ssh"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # A VM belongs to the lab only if it is named exactly <prefix>-control or <prefix>-nodeN.
@@ -1402,30 +1545,31 @@ function Get-LabVmDirs {
 }
 
 # ------------------------------------------------------------------ actions
-function Invoke-Up {
-    Assert-Administrator 'creating a lab sets up the virtual switch, the NAT network and the host IP address'
+function Invoke-Up($Pending) {
+    Assert-Administrator 'provisioning a lab may create VMs and set up the host network'
     Test-Prerequisites
 
-    # Which OS? Asked once, when the lab is first created (or taken from --distro / the existing
-    # lab). Done before the long steps so the rest of the run is unattended.
-    Set-ActiveDistro (Resolve-Distro)
-    Save-DistroChoice
+    if ($Pending) {
+        Restore-BuildSettings $Pending
+        Write-Step "Resuming provisioning for profile '$Prefix'"
+    } else {
+        Set-ActiveDistro (Resolve-Distro)
+        $labNames = @("$Prefix-control") + @(1..$Workers | ForEach-Object { "$Prefix-node$_" })
+        if ($labNames | Where-Object { -not (Get-VM -Name $_ -ErrorAction SilentlyContinue) }) {
+            $script:MemoryMode = Read-MemoryMode
+        }
+        Save-PendingBuild
+    }
+    if ((Get-SavedDistroKey) -ne $DistroKey) { Save-DistroChoice }
     Write-Ok "OS: $($Distro.Name)"
     if ($MemoryMB -lt $Distro.MinMemoryMB) {
         Write-Warn2 "$($Distro.Short) needs about $($Distro.MinMemoryMB) MB per VM to install packages reliably (you asked for $MemoryMB MB). Consider --memory $($Distro.MinMemoryMB)."
     }
 
-    # Ask about memory next. Only asked when this run will actually create VMs;
-    # existing VMs keep their settings.
-    $labNames = @("$Prefix-control") + @(1..$Workers | ForEach-Object { "$Prefix-node$_" })
-    $newVms   = @($labNames | Where-Object { -not (Get-VM -Name $_ -ErrorAction SilentlyContinue) })
-    if ($newVms.Count -gt 0) {
-        $script:MemoryMode = Read-MemoryMode
-        if ($MemoryMode -eq 'dynamic') {
-            Write-Ok "Memory: dynamic ($DynMinMB MB minimum, $MemoryMB MB at start, $DynMaxMB MB maximum)"
-        } else {
-            Write-Ok "Memory: static ($MemoryMB MB per VM)"
-        }
+    if ($MemoryMode -eq 'dynamic') {
+        Write-Ok "New VMs: dynamic memory ($DynMinMB MB minimum, $MemoryMB MB at start, $DynMaxMB MB maximum)"
+    } else {
+        Write-Ok "New VMs: static memory ($MemoryMB MB per VM)"
     }
 
     Initialize-SshKey
@@ -1435,39 +1579,48 @@ function Invoke-Up {
     $control = "$Prefix-control"
     $workers = 1..$Workers | ForEach-Object { "$Prefix-node$_" }
 
-    New-LabVm -Name $control -IsControl $true
-    foreach ($w in $workers) { New-LabVm -Name $w -IsControl $false }
+    $labNames = @($control) + $workers
+    foreach ($n in $labNames) {
+        try { New-LabVm -Name $n -IsControl ($n -eq $control) }
+        catch { throw "${n}: VM configuration failed. $($_.Exception.Message) Check the VM in Hyper-V Manager." }
+    }
 
     Write-Step 'Starting VMs'
-    foreach ($n in @($control) + $workers) {
-        if ((Get-VM -Name $n).State -ne 'Running') { Start-VM -Name $n }
+    foreach ($n in $labNames) {
+        try {
+            if ((Get-VM -Name $n).State -ne 'Running') { Start-VM -Name $n }
+        } catch {
+            throw "${n}: starting the VM failed. $($_.Exception.Message) Check: Get-VM -Name $n"
+        }
     }
 
     Write-Step 'Waiting for SSH on the fixed IPs (first boot takes 1-3 minutes)'
     $ips = @{}
-    foreach ($n in @($control) + $workers) {
+    foreach ($n in $labNames) {
         $ips[$n] = Get-LabIp $n
         Clear-KnownHost $ips[$n]
-        Wait-Ssh $ips[$n]
+        Wait-Ssh $n $ips[$n]
         Write-Ok "$n  $($ips[$n])"
     }
 
     Write-Step 'Waiting for cloud-init to finish on every node (installs packages, up to a few minutes)'
-    foreach ($n in @($control) + $workers) {
-        Wait-CloudInit $n $ips[$n]
-        Write-Ok "$n  cloud-init done"
-    }
+    foreach ($n in $labNames) { Wait-CloudInit $n $ips[$n] }
 
     $workerIps = @{}
-    foreach ($w in $workers) { $workerIps[$w] = $ips[$w] }
+    foreach ($w in $workers) {
+        Assert-GuestCommand $w $ips[$w] 'python3'
+        $workerIps[$w] = $ips[$w]
+    }
     Set-ControlNode -ControlIp $ips[$control] -WorkerIps $workerIps -ControlName $control
+    Remove-Item -LiteralPath $PendingBuildFile -Force
 
     Write-Host ''
     Write-Host "Lab is ready.  ($($Distro.Name))" -ForegroundColor Green
-    Write-Host "  Connect:   .\ansibox.ps1 ssh      (or: ssh -i `"$KeyPath`" $LabUser@$($ips[$control]))"
+    $sshCommand = ".\ansibox.ps1 ssh --profile $Prefix --subnet $Subnet"
+    Write-Host "  Connect:   $sshCommand  (or: ssh -i `"$KeyPath`" $LabUser@$($ips[$control]))"
     Write-Host "  Then run:  cd ~/lab && ansible all -m ping"
     Write-Host "             ansible-playbook site.yml"
-    Write-Host "  Tear down: .\ansibox.ps1 delete"
+    Write-Host "  Tear down: .\ansibox.ps1 delete --profile $Prefix"
     Write-Elapsed
 }
 
@@ -1519,7 +1672,12 @@ function Invoke-Destroy {
     $dirs = Get-LabVmDirs
     $haveNet = [bool](Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue) -or
                [bool](Get-NetNat -Name $NatName -ErrorAction SilentlyContinue)
-    if (-not $vms -and -not $dirs -and -not $haveNet -and -not $Purge) { Write-Host 'Nothing to destroy.'; return }
+    $havePending = (Test-Path -LiteralPath $PendingBuildFile) -or
+                   (Test-Path -LiteralPath "$PendingBuildFile.tmp")
+    if (-not $vms -and -not $dirs -and -not $haveNet -and -not $havePending -and -not $Purge) {
+        Write-Host 'Nothing to destroy.'
+        return
+    }
 
     if (-not $Force) {
         $list = if ($vms) { ' [' + ((@($vms) | ForEach-Object { $_.Name }) -join ', ') + ']' } else { '' }
@@ -1532,10 +1690,9 @@ function Invoke-Destroy {
         Write-Step "Removing $($vm.Name)"
         if ($vm.State -ne 'Off') { Stop-VM -Name $vm.Name -TurnOff -Force }
         Remove-VM -Name $vm.Name -Force
-        Remove-Item "$VmDir\$($vm.Name)" -Recurse -Force -ErrorAction SilentlyContinue
     }
-    # Folders with no VM behind them (left by a failed 'start') are removed too.
-    foreach ($d in (Get-LabVmDirs)) { Remove-Item $d.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    # This also removes folders left by interrupted provisioning.
+    foreach ($d in (Get-LabVmDirs)) { Remove-Item -LiteralPath $d.FullName -Recurse -Force }
     Remove-LabNetwork
     Remove-Item $KnownHost -Force -ErrorAction SilentlyContinue
     # Forget the OS choice: the next 'start' asks again.
@@ -1547,6 +1704,9 @@ function Invoke-Destroy {
         Get-ChildItem "$ImgDir\*-base.vhdx" -ErrorAction SilentlyContinue |
             ForEach-Object { Set-ItemProperty $_.FullName -Name IsReadOnly -Value $false }
         Remove-Item $LabPath -Recurse -Force
+    }
+    foreach ($path in @($PendingBuildFile, "$PendingBuildFile.tmp")) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
     }
     Write-Ok 'Done.'
     Write-Elapsed
@@ -1564,10 +1724,20 @@ function Invoke-Start {
     Write-Elapsed
 }
 
-# 'start' creates the lab if it doesn't exist and resumes it if it does.
-# Resuming only powers the VMs on; it does not touch the files in ~/lab on the control node.
 function Invoke-StartCmd {
-    if ((Get-LabVms) -and -not $Flags.ContainsKey('nodes')) { Invoke-Start } else { Invoke-Up }
+    $pending = Read-PendingBuild
+    if (-not $pending -and (Get-LabVms) -and -not $Flags.ContainsKey('nodes')) {
+        Invoke-Start
+        return
+    }
+
+    try { Invoke-Up $pending }
+    catch {
+        if (Test-Path -LiteralPath $PendingBuildFile) {
+            Write-Warn2 "Provisioning is pending. To retry, run: .\ansibox.ps1 start --profile $Prefix"
+        }
+        throw
+    }
 }
 
 # --------------------------------------------------------------------- main
@@ -1597,11 +1767,14 @@ switch ($Command) {
 }
 
 switch ($Command) {
-    'start'  { Invoke-StartCmd }
+    'start'  {
+        if (Test-IsAdministrator) { Invoke-WithProvisioningLock { Invoke-StartCmd } }
+        else { Invoke-StartCmd }
+    }
     'status' { Invoke-Status }
     'ssh'    { Invoke-SshAction }
     'stop'   { Get-LabVms | Where-Object State -eq 'Running' | Stop-VM; Write-Ok 'Stopped.' }
-    'delete' { Invoke-Destroy }
+    'delete' { Invoke-WithProvisioningLock { Invoke-Destroy } }
     'help'   { Show-Help $HelpTopic }
     default  { throw "Unknown command '$Command'. Try: .\ansibox.ps1 help" }
 }
