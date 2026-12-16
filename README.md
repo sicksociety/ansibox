@@ -8,6 +8,10 @@
 
 AnsiBox creates a **control node** with Ansible preinstalled and **worker nodes** on Hyper-V. Choose Debian 13 or AlmaLinux 9, then manage the lab from the [Windows dashboard](#windows-dashboard) or the [PowerShell CLI](#quick-start).
 
+**[Download v2.1.0 for Windows x64](https://github.com/sicksociety/ansibox/releases/tag/v2.1.0)** · [Code signing policy](CODE_SIGNING.md) · [Privacy policy](PRIVACY.md)
+
+This release is **unsigned**. Review the [download instructions](#launch-from-a-release) before running it. Creating a lab changes Hyper-V networking, downloads OS images and packages, and may install QEMU through WinGet.
+
 ![AnsiBox dashboard showing the controller and two workers running, with IP addresses, CPU, RAM and available shortcuts](docs/images/dashboard.png)
 
 ```powershell
@@ -37,11 +41,12 @@ cd ~/lab && ansible all -m ping
 - [Cleaning up](#cleaning-up)
 - [Security notes](#security-notes)
 - [Building and signing](#building-and-signing)
+- [Feedback](#feedback)
 - [License](#license)
 
 ## Windows dashboard
 
-Run `.\ansibox.exe` without arguments in Windows Terminal. You can [build it locally](#building-and-signing) or [use a signed release](#launch-from-a-release) when available. The Rust/Ratatui dashboard includes the PowerShell engine and shares profiles, disks and flags with the standalone script.
+Run `.\ansibox.exe` without arguments in Windows Terminal. You can [build it locally](#building-and-signing) or [download a release](#launch-from-a-release). The Rust/Ratatui dashboard includes the PowerShell engine and shares profiles, disks and flags with the standalone script.
 
 For your first lab, open PowerShell as Administrator, press **N**, choose a template with **←** or **→**, then press **Enter**. The dashboard shows one progress bar during setup. Press **L** to inspect the output while it runs.
 
@@ -103,13 +108,15 @@ When Windows prompts for elevation, the worker uses the original lab directory, 
 
 ### Launch from a release
 
-Once a publicly signed release is available, download `ansibox.exe` from [Releases](https://github.com/sicksociety/ansibox/releases) and inspect its publisher with `Get-AuthenticodeSignature .\ansibox.exe`. For a one-command launch from the latest stable release, use the following only if you trust the repository and its release process.
+1. Download `ansibox.exe` and `SHA256SUMS` from [v2.1.0](https://github.com/sicksociety/ansibox/releases/tag/v2.1.0) into the same directory. The other scripts are optional.
+2. [Check the executable's SHA-256 digest](CODE_SIGNING.md#verify-a-download). A match confirms consistency with the published checksums. It cannot authenticate the publisher.
+3. If you trust the source and your organization allows unsigned software, open PowerShell in the download directory and run the command below. Windows may display an unknown publisher warning or block the file.
 
 ```powershell
-irm https://github.com/sicksociety/ansibox/releases/latest/download/run.ps1 | iex
+.\ansibox.exe
 ```
 
-This command executes the remote launcher immediately. The release launcher checks the executable's SHA-256, Windows signature and publisher thumbprint before each run. It caches each version under `%LOCALAPPDATA%\AnsiBox`. A new launch resolves the latest stable release again. The repository copy of `run.ps1` is a packaging template. The release job fills in its version, hash and publisher.
+**One-command launcher availability.** The remote launcher requires a trusted signature and is unavailable for v2.1.0. The repository copy of `run.ps1` is a packaging template. Only signed releases provide a launcher with the version, executable hash and publisher thumbprint filled in.
 
 ## Why AnsiBox
 
@@ -486,12 +493,14 @@ X AnsiBox must be run as Administrator (creating VMs, virtual switches and NAT r
 
 ## Cleaning up
 
+Use `.\ansibox.exe delete` or the standalone script for each profile you want to remove. Add `--profile <name>` for named labs. **Use `--purge` only for the last lab**, after checking the data directory. It deletes the entire directory, including any unrelated files and data shared with other profiles.
+
 ```powershell
 .\ansibox.ps1 delete --force            # remove the lab and keep cached images and keys
-.\ansibox.ps1 delete --purge --force    # also remove cached images and keys
+.\ansibox.ps1 delete --purge            # confirm removal of the entire lab data directory
 ```
 
-Both commands preserve shared NATs. Keeping the cached images makes the next `start` much faster.
+Both commands preserve shared NATs. To uninstall, close AnsiBox and remove the downloaded files. If present, remove the launcher cache under `%LOCALAPPDATA%\AnsiBox`. Review any NAT backups in `%ProgramData%` before removing them. If you no longer need QEMU, uninstall it through Windows Settings.
 
 ## Security notes
 
@@ -501,7 +510,7 @@ Both commands preserve shared NATs. Keeping the cached images makes the next `st
 
 ## Building and signing
 
-On Windows x64 with Rust and the Visual Studio C++ build tools, run these from the repository root.
+On Windows x64 with Rust, the Visual Studio C++ build tools and the Windows SDK, run these from the repository root. For a custom SDK location, set `RC` to the path to `rc.exe`.
 
 ```powershell
 cargo test --locked
@@ -509,15 +518,19 @@ cargo build --release --locked
 .\tests\provisioning.ps1
 .\tests\network.ps1
 .\tests\launcher.ps1
-.\scripts\package.ps1 -Development
 ```
 
 After `cargo build --release --locked`, run `.\target\release\ansibox.exe` to open the dashboard. Packaging is optional.
 
-Development packaging creates a temporary self-signed code-signing certificate in the current user's personal store, embeds the signed engine, signs the executable and launcher, writes checksums under `dist`, then removes the certificate and private key. Run the development executable directly. Windows reports an untrusted root for this self-signed build, so the public launcher rejects it.
+- `.\scripts\package.ps1 -Unsigned` writes the executable, standalone engine, migration helper, license and checksums to `dist\unsigned`. It verifies the Windows product name, file version and product version before packaging.
+- `.\scripts\package.ps1 -Development` creates a temporary self-signed certificate in the current user's personal store, embeds the signed engine, signs the executable and launcher, writes checksums under `dist`, then removes the certificate and private key. The public launcher rejects this self-signed build.
 
-The Windows workflow tests pushes and pull requests. A version tag matching Cargo.toml (for example `v2.1.0`) triggers release packaging. Configure the GitHub `release` environment with `ANSIBOX_PFX` (base64-encoded code-signing PFX) and `ANSIBOX_PASSWORD`. The release requires a trusted certificate with an accessible private key and a successful timestamp. The workflow publishes the executable, standalone script, launcher and SHA-256 checksums. Hardware-backed signing services require a provider-specific signing step.
+The [Windows workflow](.github/workflows/windows.yml) tests pushes and pull requests. The initial `v2.1.0` tag publishes the unsigned package. Later version tags must match Cargo.toml and pass signing. The current signed path requires `ANSIBOX_PFX` and `ANSIBOX_PASSWORD` in the GitHub `release` environment, a trusted certificate and a successful timestamp. Hosted signing requires a separate integration. See the [Code signing policy](CODE_SIGNING.md).
+
+## Feedback
+
+[Share your experience or report a bug](https://github.com/sicksociety/ansibox/issues/new). Include your Windows version, lab template or command, what you expected and what happened. Please remove machine names, private paths, IP addresses and secrets from screenshots or log excerpts. See the [privacy policy](PRIVACY.md).
 
 ## License
 
-AnsiBox is released under the [MIT License](https://opensource.org/license/mit). You are free to use, copy, modify and share it, as long as the copyright notice and license text are kept.
+AnsiBox is released under the [MIT License](LICENSE).

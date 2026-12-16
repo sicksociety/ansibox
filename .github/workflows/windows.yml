@@ -23,6 +23,10 @@ jobs:
         run: |
           ./tests/network.ps1
           ./tests/provisioning.ps1
+      - name: Check Windows packaging and product metadata
+        if: github.ref_type != 'tag'
+        shell: powershell
+        run: ./scripts/package.ps1 -Unsigned
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
@@ -32,13 +36,27 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      # Only the first public build is unsigned. A failed signing step must
+      # never fall back to publishing an unsigned build.
+      - name: Package unsigned v2.1.0
+        if: github.ref == 'refs/tags/v2.1.0'
+        shell: powershell
+        run: ./scripts/package.ps1 -Unsigned -Tag $env:GITHUB_REF_NAME
+      - name: Publish unsigned v2.1.0
+        if: github.ref == 'refs/tags/v2.1.0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME --verify-tag --title "AnsiBox v2.1.0 (unsigned)" --notes-file docs/releases/v2.1.0.md dist/unsigned/ansibox.exe dist/unsigned/ansibox.ps1 dist/unsigned/Expand-LabNat.ps1 dist/unsigned/LICENSE dist/unsigned/SHA256SUMS
       - name: Sign and package
+        if: github.ref != 'refs/tags/v2.1.0'
         shell: powershell
         env:
           ANSIBOX_PFX: ${{ secrets.ANSIBOX_PFX }}
           ANSIBOX_PASSWORD: ${{ secrets.ANSIBOX_PASSWORD }}
         run: ./scripts/package.ps1 -Tag $env:GITHUB_REF_NAME
       - name: Publish signed release
+        if: github.ref != 'refs/tags/v2.1.0'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME dist/* --verify-tag --generate-notes
+        run: gh release create $env:GITHUB_REF_NAME --verify-tag --generate-notes dist/ansibox.exe dist/ansibox.ps1 dist/Expand-LabNat.ps1 dist/run.ps1 dist/LICENSE dist/SHA256SUMS
