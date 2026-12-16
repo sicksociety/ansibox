@@ -52,7 +52,15 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # Print errors as one short line ("X message") instead of a PowerShell stack trace.
-trap { Write-Host "X $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
+$OriginalArguments = @($args)
+$Events = $OriginalArguments -contains '--events'
+$JsonStatus = $OriginalArguments -contains '--json'
+trap {
+    if ($Events -or $JsonStatus) {
+        [Console]::WriteLine((@{type='error'; message=$_.Exception.Message} | ConvertTo-Json -Compress))
+    } else { Write-Host "X $($_.Exception.Message)" -ForegroundColor Red }
+    exit 1
+}
 
 # ------------------------------------------------------------ command line
 # PowerShell's param() can't bind GNU-style "--flag value", so $args is parsed by hand.
@@ -191,8 +199,8 @@ function ConvertTo-DistroKey([string]$Text) {
     throw "--distro must be 'debian' or 'rhel' (also accepted: almalinux, alma, redhat). Got '$Text'."
 }
 
-$ValueFlags  = 'nodes', 'node', 'memory', 'memory-mode', 'cpus', 'disk-size', 'subnet', 'dns', 'profile', 'distro'
-$SwitchFlags = 'force', 'purge', 'help'
+$ValueFlags  = 'nodes', 'node', 'memory', 'memory-mode', 'cpus', 'disk-size', 'subnet', 'dns', 'profile', 'distro', 'template', 'name', 'relay', 'lab-home'
+$SwitchFlags = 'force', 'purge', 'help', 'json', 'events', 'no-elevate', 'uac', 'version'
 # Short flags. -n is --nodes for 'start' but --node for 'ssh'.
 $ShortFlags  = @{ p = 'profile'; f = 'force'; h = 'help'; n = 'nodes' }
 
@@ -204,7 +212,7 @@ if ($tokens.Count -gt 0 -and $tokens[0] -notlike '-*') {
 }
 $CommandAliases = @{ up = 'start'; destroy = 'delete' }     # old names still work
 if ($CommandAliases.ContainsKey($Command)) { $Command = $CommandAliases[$Command] }
-if ($Command -eq 'ssh') { $ShortFlags['n'] = 'node' }
+if ($Command -in @('ssh','stop','restart')) { $ShortFlags['n'] = 'node' }
 
 $Flags = @{}
 $Rest  = @()
@@ -229,6 +237,34 @@ for ($i = 0; $i -lt $tokens.Count; $i++) {
         $Flags[$long] = $val
     }
     else { throw "Unknown flag '$t'. Try: .\ansibox.ps1 help" }
+}
+
+if ($Flags.ContainsKey('version')) { Write-Output 'AnsiBox 2.1.0'; exit 0 }
+if ($Events -or $JsonStatus) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
+if ($Flags.ContainsKey('relay')) {
+    if ($Flags.relay -notmatch '^ansibox-[a-f0-9]{32}$' -or -not ($Events -or $JsonStatus)) { throw 'Invalid output pipe.' }
+    $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $Flags.relay, [IO.Pipes.PipeDirection]::Out)
+    $pipe.Connect(10000)
+    $writer = [IO.StreamWriter]::new($pipe, [Text.UTF8Encoding]::new($false))
+    $writer.AutoFlush = $true
+    [Console]::SetOut($writer)
+}
+if ($Flags.ContainsKey('lab-home')) { $env:LAB_HOME = $Flags['lab-home'] }
+if ($JsonStatus -and ($Command -ne 'status' -or $Events)) { throw 'Use --json with status only.' }
+if ($Events -and ($Command -in @('ssh','help') -or $Flags.ContainsKey('help'))) { throw 'This command requires a terminal.' }
+if ($Flags.ContainsKey('node') -and $Command -notin @('start','stop','restart','ssh')) { throw 'Unexpected --node.' }
+if ($Flags.ContainsKey('template')) {
+    $templates = @{
+        small = @{nodes=2; memory=1024; cpus=1; distro='debian'}
+        standard = @{nodes=3; memory=1024; cpus=2; distro='debian'}
+        enterprise = @{nodes=4; memory=2048; cpus=2; distro='rhel'}
+    }
+    if ($Command -ne 'start' -or -not $templates.ContainsKey($Flags.template)) {
+        throw 'Use start --template small, standard or enterprise.'
+    }
+    foreach ($entry in $templates[$Flags.template].GetEnumerator()) {
+        if (-not $Flags.ContainsKey($entry.Key)) { $Flags[$entry.Key] = $entry.Value }
+    }
 }
 
 # ---- flags -> the variables the rest of the script uses
@@ -278,6 +314,8 @@ else { throw "--subnet must be a /24 such as 10.77.5.0/24 (got '$subnetText')." 
 # Set the LAB_HOME environment variable to keep the lab data somewhere else
 $LabPath = if ($env:LAB_HOME) { $env:LAB_HOME } else { Join-Path $env:USERPROFILE 'ansible-lab' }
 
+$LabPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LabPath)
+$ProfileFile = Join-Path $LabPath "$Prefix.profile.json"
 $Force  = $Flags.ContainsKey('force')
 $Purge  = $Flags.ContainsKey('purge')
 # For 'ssh': which node to connect to (control, node1, node2, ...)
@@ -310,9 +348,24 @@ $BatchOpts = $BaseOpts + @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
                           '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3')
 
 # ------------------------------------------------------------------ helpers
-function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
-function Write-Ok($msg)   { Write-Host "    $msg" -ForegroundColor Green }
-function Write-Warn2($msg){ Write-Host "    $msg" -ForegroundColor Yellow }
+function Write-Event($Type, $Message, $Data = $null) {
+    [Console]::WriteLine((@{type=$Type; message=$Message; data=$Data} | ConvertTo-Json -Depth 5 -Compress))
+}
+function Write-Step($msg) {
+    if ($Events) { Write-Event 'step' $msg; return }
+    if ($JsonStatus) { return }
+    Write-Host "==> $msg" -ForegroundColor Cyan
+}
+function Write-Ok($msg) {
+    if ($Events) { Write-Event 'ok' $msg; return }
+    if ($JsonStatus) { return }
+    Write-Host "    $msg" -ForegroundColor Green
+}
+function Write-Warn2($msg) {
+    if ($Events) { Write-Event 'warning' $msg; return }
+    if ($JsonStatus) { return }
+    Write-Host "    $msg" -ForegroundColor Yellow
+}
 
 # ---- run timer: shown only by 'start' and 'delete' (the long-running commands)
 # Started in the main section. Time spent waiting for the user to answer a question is
@@ -333,6 +386,7 @@ function Format-Elapsed([TimeSpan]$Span) {
 }
 
 function Write-Elapsed {
+    if ($Events) { Write-Event 'elapsed' (Format-Elapsed $CommandTimer.Elapsed); return }
     Write-Host ''
     Write-Host ("Total time: {0}" -f (Format-Elapsed $CommandTimer.Elapsed)) -ForegroundColor Cyan
 }
@@ -398,8 +452,17 @@ function Show-Usage {
     Write-HelpRow 'status' 'List the lab VMs: state, OS, IP address, CPUs, memory'
     Write-HelpRow 'ssh'    'Open an SSH session on a node (default: the control node)'
     Write-HelpRow 'stop'   'Shut the lab VMs down. Disks and data are kept'
-    Write-HelpRow 'delete' 'Remove the lab VMs, their disks, the virtual switch and the NAT network'
+    Write-HelpRow 'delete' 'Remove the lab VMs, their disks, the virtual switch and any dedicated NAT'
+    Write-HelpRow 'doctor' 'Check dependencies, permissions, network and resources'
+    Write-HelpRow 'snapshot / restore' 'Save or restore a checkpoint on every VM (--name baseline)'
+    Write-HelpRow 'restart' 'Restart a running VM with --node node1'
+    Write-HelpRow 'ping' 'Run ansible all -m ping from the control node'
     Write-HelpRow 'help'   'This page'
+    Write-HelpRow '--template' 'start with small, standard or enterprise defaults'
+    Write-HelpRow '--node' 'Target an existing VM for start, stop, restart or ssh'
+    Write-HelpRow '--json / --events' 'JSON status / streaming JSON events'
+    Write-HelpRow '--no-elevate' 'Disable interactive UAC prompts'
+    Write-HelpRow '--version' 'Print version'
 
     Write-HelpTitle 'OPTIONS  (the ones for start are listed in: help start)'
     Write-HelpRow '-p, --profile <name>' 'Lab name and VM prefix (default: lab)'
@@ -550,7 +613,7 @@ function Show-CommandHelp([string]$Name) {
         'delete' {
             Write-HelpTitle 'DELETE'
             Write-HelpText @(
-                'Removes the lab: its VMs and disks, the virtual switch and the NAT network, and the',
+                'Removes the lab: its VMs and disks, the virtual switch and any dedicated NAT, and the',
                 'remembered OS choice or pending build. The SSH key and downloaded OS images are kept,',
                 'so the next start is faster. Asks for confirmation and prints the total time.'
             )
@@ -563,7 +626,7 @@ function Show-CommandHelp([string]$Name) {
             Write-HelpRow '-p, --profile <name>' 'Lab name and VM prefix (default: lab).' 24
             Write-HelpTitle 'NOTES'
             Write-HelpText @(
-                '- Needs Administrator: it removes the virtual switch and the NAT network.',
+                '- Needs Administrator: it removes the virtual switch and any dedicated NAT.',
                 "- Only VMs named $Prefix-control and $Prefix-node<N> are removed; other VMs are left alone."
             )
             Write-HelpTitle 'EXAMPLES'
@@ -581,6 +644,7 @@ function Show-Help([string]$Topic) {
     if (-not $Topic) { Show-Usage; return }
     $name = $Topic.ToLower()
     if ($CommandAliases.ContainsKey($name)) { $name = $CommandAliases[$name] }
+    if ($name -in @('doctor','snapshot','restore','restart','ping')) { Show-Usage; return }
     if ($name -eq 'help') { Show-Usage; return }
     if (@('start', 'status', 'ssh', 'stop', 'delete') -notcontains $name) {
         throw "No help for '$Topic'. Commands: start, status, ssh, stop, delete. Try: .\ansibox.ps1 help"
@@ -591,7 +655,7 @@ function Show-Help([string]$Topic) {
 # ------------------------------------------------------------ interactive menus
 # Can we ask the user something? (not when input is redirected, e.g. CI / piped runs)
 function Test-CanAsk {
-    return ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected)
+    return (-not $Events -and -not $JsonStatus -and -not $env:CI -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected)
 }
 
 # One reusable, framed multiple-choice question. ASCII only on purpose: box-drawing
@@ -679,7 +743,7 @@ function Read-DistroChoice {
 #   - With nobody to ask (input redirected, CI) the default is used.
 # A pending build saves the answer so retrying uses the same settings.
 function Read-MemoryMode {
-    if ($Flags.ContainsKey('memory-mode')) { return $MemoryMode }
+    if ($Flags.ContainsKey('memory-mode') -or (Test-Path -LiteralPath $ProfileFile)) { return $MemoryMode }
     if (-not (Test-CanAsk)) { return $DefaultMemoryMode }
 
     $opts = @(
@@ -735,6 +799,7 @@ function Resolve-Distro {
         return $current
     }
     if ($DistroFlag) { return $DistroFlag }
+    if ($DistroKey) { return $DistroKey }
     return (Read-DistroChoice)
 }
 
@@ -753,11 +818,11 @@ function Get-BuildSettings {
     }
 }
 
-function Read-PendingBuild {
-    if (-not (Test-Path -LiteralPath $PendingBuildFile)) { return $null }
+function Read-PendingBuild($Path = $PendingBuildFile) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
 
     try {
-        $saved = Get-Content -LiteralPath $PendingBuildFile -Raw | ConvertFrom-Json
+        $saved = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
         if ($saved -isnot [pscustomobject] -or $saved.version -ne 1) { throw 'Unsupported record format.' }
         $settings = [ordered]@{ version = 1 }
         foreach ($flag in @('distro', 'nodes', 'subnet', 'dns', 'cpus', 'memory', 'memory-mode', 'disk-size')) {
@@ -779,6 +844,7 @@ function Read-PendingBuild {
         Assert-Range 'disk-size' $settings['disk-size'] 4 200 'GB'
         return $settings
     } catch {
+        if ($Path -eq $ProfileFile) { throw "Cannot read profile '$Path'. $($_.Exception.Message)" }
         throw "Cannot read pending build '$PendingBuildFile'. Fix the record or run delete for this profile. $($_.Exception.Message)"
     }
 }
@@ -796,11 +862,12 @@ function Save-PendingBuild {
     }
 }
 
-function Restore-BuildSettings($Saved) {
+function Restore-BuildSettings($Saved, [switch]$Defaults) {
     $requested = Get-BuildSettings
     $requested.distro = $DistroFlag
-    foreach ($flag in $Saved.Keys) {
+    foreach ($flag in @($Saved.Keys)) {
         if ($Flags.ContainsKey($flag) -and $Saved[$flag] -ne $requested[$flag]) {
+            if ($Defaults) { $Saved[$flag] = $requested[$flag]; continue }
             throw "Pending build uses --$flag '$($Saved[$flag])'. Retry start for this profile without that flag, or use delete to discard the pending build."
         }
     }
@@ -824,7 +891,7 @@ function Invoke-WithProvisioningLock([scriptblock]$Action) {
     try {
         try { $acquired = $mutex.WaitOne(0) }
         catch [Threading.AbandonedMutexException] { $acquired = $true }
-        if (-not $acquired) { throw 'Another AnsiBox start or delete is in progress on this host. Retry after it finishes.' }
+        if (-not $acquired) { throw 'Another AnsiBox start or delete operation, checkpoint or VM action is in progress on this host. Retry after it finishes.' }
         & $Action
     } finally {
         if ($acquired) { $mutex.ReleaseMutex() }
@@ -855,6 +922,7 @@ function Test-IsAdministrator {
 # Only called by the commands/steps that really need elevation; $Reason says why.
 function Assert-Administrator([string]$Reason = 'it changes system-level settings') {
     if (-not (Test-IsAdministrator)) {
+        Request-Elevation $Reason
         Stop-Prereq "'$Command' needs Administrator rights: $Reason." @(
             'Close this window and open PowerShell as Administrator: right-click Start, then choose "Terminal (Admin)" or "Windows PowerShell (Admin)".',
             "Go back to this folder and re-run:  .\ansibox.ps1 $Command"
@@ -877,6 +945,7 @@ function Test-HasHyperVAccess { return ((Test-IsAdministrator) -or (Test-IsHyper
 # For commands that only manage existing VMs (status, stop, start/resume).
 function Assert-HyperVAccess {
     if (Test-HasHyperVAccess) { return }
+    Request-Elevation 'Hyper-V access is required'
     Stop-Prereq "'$Command' needs permission to manage Hyper-V virtual machines." @(
         'Quick way: open PowerShell as Administrator and re-run this command.',
         'One-time fix, so status/stop/start/ssh never need Administrator again: in an elevated PowerShell run  Add-LocalGroupMember -Group (Get-LocalGroup -SID S-1-5-32-578) -Member $env:USERNAME  then sign out and back in.',
@@ -954,6 +1023,7 @@ function Assert-HyperV {
         )
     }
     if ($svc.Status -ne 'Running') {
+        if ($Command -eq 'doctor') { throw 'Hyper-V service vmms is stopped.' }
         Assert-Administrator 'the Hyper-V Virtual Machine Management service (vmms) is stopped and starting a service is an admin task'
         Write-Warn2 'Hyper-V Virtual Machine Management service is stopped - starting it'
         try {
@@ -1028,10 +1098,48 @@ function Get-LabIp([string]$Name)  { return "$Subnet.$(Get-LabLastOctet $Name)" 
 function Get-LabMac([string]$Name) { return ('00155D100A{0:X2}' -f (Get-LabLastOctet $Name)) }
 
 # --- internal switch + host gateway IP + NAT -------------------------------
+# Compare the network bits in host byte order. Only a strict supernet can
+# serve separate /24 switches. An unrelated NAT on our exact /24 is a conflict.
+function Test-SharedNatPrefix([string]$Cidr) {
+    if ($Cidr -notmatch '^([0-9.]+)/(\d{1,2})$') { return $false }
+    $bits = [int]$Matches[2]
+    if ($bits -lt 1 -or $bits -ge $NetPrefix) { return $false }
+    $network = [Net.IPAddress]::Parse($Matches[1]).GetAddressBytes()
+    $lab = [Net.IPAddress]::Parse("$Subnet.0").GetAddressBytes()
+    $shift = 32 - $bits
+    $networkId = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($network, 0))
+    $labId = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($lab, 0))
+    return (($networkId -shr $shift) -eq ($labId -shr $shift))
+}
+
+function Get-CompatibleLabNat {
+    $cidr = "$Subnet.0/$NetPrefix"
+    $nats = @(Get-NetNat -ErrorAction Stop)
+    if ($nats.Count -gt 1) { throw 'Multiple WinNAT networks found. Check Get-NetNat.' }
+    if (-not $nats.Count) { return }
+    $nat = $nats[0]
+    $range = $nat.InternalIPInterfaceAddressPrefix
+    if ($nat.Name -eq $NatName -and $range -eq $cidr) { return $nat }
+    if (Test-SharedNatPrefix $range) {
+        if (-not $nat.Active) { throw "Shared NAT '$($nat.Name)' is inactive." }
+        return $nat
+    }
+    throw "Another NAT already exists: '$($nat.Name)' ($range). A shared NAT must cover $cidr and the existing network."
+}
+
+function Get-DedicatedLabNat {
+    # A widened NAT belongs to the host even if it retained the lab's old name.
+    Get-NetNat -Name $NatName -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq $NatName -and $_.InternalIPInterfaceAddressPrefix -match '/24$' }
+}
+
 function Initialize-LabNetwork {
+    $nat = Get-CompatibleLabNat
     $alias = "vEthernet ($SwitchName)"
 
-    if (-not (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue)) {
+    $switch = Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue
+    if ($switch -and $switch.SwitchType -ne 'Internal') { throw "Switch '$SwitchName' must be internal." }
+    if (-not $switch) {
         Write-Step "Creating internal switch '$SwitchName'"
         New-VMSwitch -Name $SwitchName -SwitchType Internal | Out-Null
     }
@@ -1044,6 +1152,7 @@ function Initialize-LabNetwork {
 
     $hasGw = Get-NetIPAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue |
              Where-Object { $_.IPAddress -eq $GatewayIp }
+    if ($hasGw -and $hasGw.PrefixLength -ne $NetPrefix) { throw "Expected $GatewayIp/$NetPrefix on $alias." }
     if (-not $hasGw) {
         $clash = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
                  Where-Object { $_.IPAddress -like "$Subnet.*" -and $_.InterfaceAlias -ne $alias }
@@ -1055,26 +1164,20 @@ function Initialize-LabNetwork {
     }
 
     $cidr = "$Subnet.0/$NetPrefix"
-    $nats = @(Get-NetNat -ErrorAction SilentlyContinue)
-    $mine = $nats | Where-Object { $_.Name -eq $NatName }
-    if ($mine) {
-        if ($mine.InternalIPInterfaceAddressPrefix -ne $cidr) {
-            throw "NAT '$NatName' exists for $($mine.InternalIPInterfaceAddressPrefix), not $cidr. Run '.\ansibox.ps1 delete' first."
-        }
-    } else {
-        if ($nats.Count -gt 0) {
-            throw "Another NAT already exists ('$($nats[0].Name)', $($nats[0].InternalIPInterfaceAddressPrefix)). Windows supports only one NAT network per host. Remove it (Remove-NetNat -Name '$($nats[0].Name)') or reuse it with a matching --subnet / --profile."
-        }
+    if (-not $nat) {
         Write-Step "Creating NAT '$NatName' for $cidr"
         New-NetNat -Name $NatName -InternalIPInterfaceAddressPrefix $cidr | Out-Null
+    } elseif (Test-SharedNatPrefix $nat.InternalIPInterfaceAddressPrefix) {
+        Write-Ok "Using shared NAT '$($nat.Name)' ($($nat.InternalIPInterfaceAddressPrefix))"
     }
     Write-Ok "Network ready: $cidr via $GatewayIp (switch '$SwitchName')"
 }
 
 function Remove-LabNetwork {
-    if (Get-NetNat -Name $NatName -ErrorAction SilentlyContinue) {
+    $dedicated = Get-DedicatedLabNat
+    if ($dedicated) {
         Write-Step "Removing NAT '$NatName'"
-        Remove-NetNat -Name $NatName -Confirm:$false
+        Remove-NetNat -InputObject $dedicated -Confirm:$false
     }
     if (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue) {
         Write-Step "Removing switch '$SwitchName'"
@@ -1089,13 +1192,12 @@ function Remove-LabNetwork {
 function Test-LabNetworkHealthy {
     try {
         $alias = "vEthernet ($SwitchName)"
-        if (-not (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue)) { return $false }
+        $switch = Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue
+        if (-not $switch -or $switch.SwitchType -ne 'Internal') { return $false }
         $gw = Get-NetIPAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-              Where-Object { $_.IPAddress -eq $GatewayIp }
+              Where-Object { $_.IPAddress -eq $GatewayIp -and $_.PrefixLength -eq $NetPrefix }
         if (-not $gw) { return $false }
-        $nat = Get-NetNat -Name $NatName -ErrorAction SilentlyContinue
-        if (-not $nat) { return $false }
-        return ($nat.InternalIPInterfaceAddressPrefix -eq "$Subnet.0/$NetPrefix")
+        return [bool](Get-CompatibleLabNat)
     } catch { return $false }
 }
 
@@ -1107,7 +1209,7 @@ function Get-QemuImg {
 
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         Write-Step 'Installing QEMU (only needed for qemu-img) via winget'
-        winget install --id SoftwareFreedomConservancy.QEMU -e --accept-package-agreements --accept-source-agreements | Out-Host
+        winget install --id SoftwareFreedomConservancy.QEMU -e --accept-package-agreements --accept-source-agreements | ForEach-Object { Write-Step $_ }
         if (Test-Path $p) { return $p }
     }
     throw 'qemu-img not found. Install QEMU for Windows (https://qemu.weilnetz.de/w64/) and re-run.'
@@ -1179,28 +1281,96 @@ function Get-ExpectedHash([string[]]$Lines, [string]$FileName, [string]$Algo) {
     return $null
 }
 
+# The elevated worker has no visible stderr. Relay curl's progress and diagnostics
+# over the same channel as other provisioning events.
+function Invoke-ImageTransfer([string]$Url, [string]$Path, [switch]$Resume) {
+    $curl = [Diagnostics.Process]::new()
+    $curl.StartInfo.FileName = (Get-Command curl.exe -CommandType Application | Select-Object -First 1).Source
+    $curl.StartInfo.UseShellExecute = $false
+    $curl.StartInfo.CreateNoWindow = $true
+    $curl.StartInfo.RedirectStandardError = $true
+    $options = '-q -fL --connect-timeout 20 --speed-limit 1024 --speed-time 60'
+    if ($Resume) { $options += ' --continue-at -' }
+    $curl.StartInfo.Arguments = "$options -sS -o `"$Path`" `"$Url`""
+    try {
+        [void]$curl.Start()
+        $errors = $curl.StandardError.ReadToEndAsync()
+        while (-not $curl.WaitForExit(2000)) {
+            if (Test-Path -LiteralPath $Path) {
+                $size = (Get-Item -LiteralPath $Path).Length / 1MB
+                $message = 'Downloaded {0:N1} MiB' -f $size
+                if ($Events) { Write-Event 'progress' $message }
+                else { Write-Step $message }
+            }
+        }
+        return [pscustomobject]@{ Code = $curl.ExitCode; Detail = $errors.Result.Trim() }
+    } finally {
+        $curl.Dispose()
+    }
+}
+
+function Receive-ImageFile([string]$Url, [string]$Path, [switch]$Resume) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $partial = $Resume -and (Test-Path -LiteralPath $Path)
+        $result = Invoke-ImageTransfer $Url $Path -Resume:$partial
+        if ($result.Code -eq 0) { return }
+        $message = "Download failed (curl exit $($result.Code)). $($result.Detail)`n$Url"
+        if ($partial -and ($result.Code -in @(33,36) -or $result.Detail -match '\b416\b')) {
+            # A changed image or a mirror without range support needs a fresh transfer.
+            Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        } elseif ($result.Code -notin @(5,6,7,16,18,22,28,35,52,55,56,92)) {
+            throw $message
+        }
+        if ($attempt -eq 3) { throw $message }
+        Write-Warn2 "$message Retrying ($($attempt + 1)/3)."
+        Start-Sleep -Seconds $attempt
+    }
+}
+
+# Stream local file hashes without depending on the optional PowerShell Utility module.
+function Get-AnsiBoxFileHash([string]$LiteralPath, [ValidateSet('SHA256','SHA512')][string]$Algorithm) {
+    $stream = [IO.File]::OpenRead($LiteralPath)
+    $hasher = [Security.Cryptography.HashAlgorithm]::Create($Algorithm)
+    try {
+        $digest = $hasher.ComputeHash($stream)
+        return [BitConverter]::ToString($digest).Replace('-', '')
+    } finally {
+        $stream.Dispose()
+        $hasher.Dispose()
+    }
+}
+
 # Builds the shared base disk of the selected OS (one VHDX per OS, built once).
 function Initialize-BaseDisk {
     if (Test-Path $BaseVhdx) { return }
     New-Item -ItemType Directory -Force $ImgDir | Out-Null
     $imageName = $Distro.ImageName
-    $qcow      = "$ImgDir\$imageName"
-
-    if (-not (Test-Path $qcow)) {
-        Write-Step "Downloading $imageName (one time)"
-        & curl.exe -fL --progress-bar -o $qcow "$($Distro.ImageBase)/$imageName"
-        if ($LASTEXITCODE -ne 0) { Remove-Item $qcow -ErrorAction SilentlyContinue; throw 'Image download failed.' }
+    $qcow = Join-Path $ImgDir $imageName
+    $manifest = Join-Path $ImgDir "$($Distro.SumsFile).tmp"
+    try {
+        Write-Step "Fetching $($Distro.SumsFile)"
+        Receive-ImageFile "$($Distro.ImageBase)/$($Distro.SumsFile)" $manifest
+        $sums = Get-Content -LiteralPath $manifest
+        $expected = Get-ExpectedHash -Lines @($sums) -FileName $imageName -Algo $Distro.Algo
+        if (-not $expected) { throw "Could not find $imageName in $($Distro.SumsFile)." }
+    } finally {
+        Remove-Item -LiteralPath $manifest -Force -ErrorAction SilentlyContinue
     }
 
-    Write-Step "Verifying $($Distro.Algo) checksum"
-    $sums = & curl.exe -fsSL "$($Distro.ImageBase)/$($Distro.SumsFile)"
-    if ($LASTEXITCODE -ne 0) { throw "Could not download $($Distro.SumsFile) to verify the image." }
-    $expected = Get-ExpectedHash -Lines @($sums) -FileName $imageName -Algo $Distro.Algo
-    if (-not $expected) { throw "Could not find $imageName in $($Distro.SumsFile)." }
-    $actual = (Get-FileHash $qcow -Algorithm $Distro.Algo).Hash.ToLower()
-    if ($expected -ne $actual) {
-        Remove-Item $qcow -Force
-        throw 'Checksum mismatch: the upstream image changed (the "latest" alias is rebuilt regularly) or the download was corrupted. The cached copy was removed - re-run to fetch a fresh one.'
+    $part = "$qcow.part"
+    if ((Test-Path -LiteralPath $qcow) -and (Get-AnsiBoxFileHash -LiteralPath $qcow -Algorithm $Distro.Algo) -ne $expected) {
+        Write-Warn2 'Cached image failed verification. Downloading a fresh copy.'
+        Remove-Item -LiteralPath $qcow -Force
+    }
+    if (-not (Test-Path -LiteralPath $qcow)) {
+        Write-Step "Downloading $imageName"
+        Receive-ImageFile "$($Distro.ImageBase)/$imageName" $part -Resume
+        Write-Step "Verifying $($Distro.Algo) checksum"
+        if ((Get-AnsiBoxFileHash -LiteralPath $part -Algorithm $Distro.Algo) -ne $expected) {
+            Remove-Item -LiteralPath $part -Force
+            throw 'Checksum mismatch. The incomplete or outdated download was removed. Retry start.'
+        }
+        [IO.File]::Move($part, $qcow)
     }
     Write-Ok 'Checksum OK'
 
@@ -1210,7 +1380,7 @@ function Initialize-BaseDisk {
     # (Get-VHD / Resize-VHD) key off the extension.
     $tmp  = "$ImgDir\$($Distro.BaseId)-base.building.vhdx"
     Remove-Item $tmp -ErrorAction SilentlyContinue
-    & $qemu convert -O vhdx -o subformat=dynamic -p $qcow $tmp
+    & $qemu convert -O vhdx -o subformat=dynamic -p $qcow $tmp | ForEach-Object { Write-Step $_ }
     if ($LASTEXITCODE -ne 0) { throw 'qemu-img convert failed.' }
     Repair-VhdxFile $tmp
 
@@ -1466,7 +1636,7 @@ function Send-LabFile([string]$Ip, [string]$LocalPath, [string]$RemoteName) {
     }
     if ($result.ExitCode -ne 0) { throw "Checking $remote failed (exit $($result.ExitCode))." }
 
-    $localHash = (Get-FileHash $LocalPath -Algorithm SHA256).Hash
+    $localHash = (Get-AnsiBoxFileHash -LiteralPath $LocalPath -Algorithm SHA256)
     $result = Invoke-Remote $Ip "sha256sum -- $remote"
     if ($result.ExitCode -ne 0 -or ($result.Output -join '') -notmatch '^([0-9a-f]{64})\s') {
         throw "Reading the checksum of $remote failed (exit $($result.ExitCode))."
@@ -1558,8 +1728,9 @@ function Invoke-Up($Pending) {
         if ($labNames | Where-Object { -not (Get-VM -Name $_ -ErrorAction SilentlyContinue) }) {
             $script:MemoryMode = Read-MemoryMode
         }
-        Save-PendingBuild
     }
+    $null = Get-CompatibleLabNat
+    if (-not $Pending) { Save-PendingBuild }
     if ((Get-SavedDistroKey) -ne $DistroKey) { Save-DistroChoice }
     Write-Ok "OS: $($Distro.Name)"
     if ($MemoryMB -lt $Distro.MinMemoryMB) {
@@ -1572,6 +1743,7 @@ function Invoke-Up($Pending) {
         Write-Ok "New VMs: static memory ($MemoryMB MB per VM)"
     }
 
+    Test-LabCapacity
     Initialize-SshKey
     Initialize-BaseDisk
     Initialize-LabNetwork
@@ -1612,7 +1784,16 @@ function Invoke-Up($Pending) {
         $workerIps[$w] = $ips[$w]
     }
     Set-ControlNode -ControlIp $ips[$control] -WorkerIps $workerIps -ControlName $control
-    Remove-Item -LiteralPath $PendingBuildFile -Force
+    if ([IO.File]::Exists($ProfileFile)) {
+        [IO.File]::Replace($PendingBuildFile, $ProfileFile, "$ProfileFile.previous")
+        Remove-Item -LiteralPath "$ProfileFile.previous" -Force -ErrorAction SilentlyContinue
+    } else { [IO.File]::Move($PendingBuildFile, $ProfileFile) }
+
+    if ($Events) {
+        Write-Ok "Lab is ready.  ($($Distro.Name))"
+        Write-Elapsed
+        return
+    }
 
     Write-Host ''
     Write-Host "Lab is ready.  ($($Distro.Name))" -ForegroundColor Green
@@ -1626,18 +1807,23 @@ function Invoke-Up($Pending) {
 
 function Invoke-Status {
     $vms = Get-LabVms
-    if (-not $vms) { Write-Host 'No lab VMs found. Run: .\ansibox.ps1 start'; return }
+    $vms = @($vms | Where-Object { $_ })
     $os = $Distros[(Get-LabDistroKey)].Short
-    $vms | ForEach-Object {
+    $rows = @($vms | Sort-Object Name | ForEach-Object {
         [pscustomobject]@{
             Name     = $_.Name
-            State    = $_.State
+            State    = [string]$_.State
             OS       = $os
             IP       = Get-LabIp $_.Name
             CPUs     = $_.ProcessorCount
             MemoryMB = [int]($_.MemoryStartup / 1MB)
         }
-    } | Format-Table -AutoSize
+    })
+    $status = [ordered]@{profile=$Prefix; subnet=$Subnet; pending=(Test-Path -LiteralPath $PendingBuildFile); nodes=$rows}
+    if ($JsonStatus) { [Console]::WriteLine(($status | ConvertTo-Json -Compress -Depth 4)); return }
+    if ($Events) { Write-Event 'status' "$Prefix on $Subnet.0/24" $status; return }
+    if (-not $rows) { Write-Host 'No lab VMs found. Run: .\ansibox.ps1 start'; return }
+    $rows | Format-Table -AutoSize
 }
 
 function Invoke-SshAction {
@@ -1671,17 +1857,18 @@ function Invoke-Destroy {
     $vms  = Get-LabVms
     $dirs = Get-LabVmDirs
     $haveNet = [bool](Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue) -or
-               [bool](Get-NetNat -Name $NatName -ErrorAction SilentlyContinue)
-    $havePending = (Test-Path -LiteralPath $PendingBuildFile) -or
+               [bool](Get-DedicatedLabNat)
+    $havePending = (Test-Path -LiteralPath $ProfileFile) -or (Test-Path -LiteralPath $PendingBuildFile) -or
                    (Test-Path -LiteralPath "$PendingBuildFile.tmp")
     if (-not $vms -and -not $dirs -and -not $haveNet -and -not $havePending -and -not $Purge) {
-        Write-Host 'Nothing to destroy.'
+        Write-Ok 'Nothing to destroy.'
         return
     }
 
     if (-not $Force) {
+        if ($Events) { throw 'Deleting in event mode requires --force.' }
         $list = if ($vms) { ' [' + ((@($vms) | ForEach-Object { $_.Name }) -join ', ') + ']' } else { '' }
-        $what = if ($Purge) { "ALL lab VMs$list, the lab switch/NAT and everything in $LabPath (keys + cached images)" } else { "all lab VMs$list, their disks and the lab switch/NAT" }
+        $what = if ($Purge) { "ALL lab VMs$list, the lab switch and any dedicated lab NAT and everything in $LabPath (keys + cached images)" } else { "all lab VMs$list, their disks and the lab switch and any dedicated lab NAT" }
         $ans = Read-Answer "This will delete $what. Continue? [y/N]"
         if ($ans -notmatch '^(y|yes)$') { Write-Host 'Aborted.'; return }
     }
@@ -1705,7 +1892,7 @@ function Invoke-Destroy {
             ForEach-Object { Set-ItemProperty $_.FullName -Name IsReadOnly -Value $false }
         Remove-Item $LabPath -Recurse -Force
     }
-    foreach ($path in @($PendingBuildFile, "$PendingBuildFile.tmp")) {
+    foreach ($path in @($ProfileFile, $PendingBuildFile, "$PendingBuildFile.tmp")) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
     }
     Write-Ok 'Done.'
@@ -1734,9 +1921,159 @@ function Invoke-StartCmd {
     try { Invoke-Up $pending }
     catch {
         if (Test-Path -LiteralPath $PendingBuildFile) {
-            Write-Warn2 "Provisioning is pending. To retry, run: .\ansibox.ps1 start --profile $Prefix"
+            if ($Events) { Write-Warn2 "Provisioning pending for $Prefix. Retry start with the same profile." }
+            else { Write-Warn2 "Provisioning is pending. To retry, run: .\ansibox.ps1 start --profile $Prefix" }
         }
         throw
+    }
+}
+
+# Relaunch the same script once. Only output crosses the pipe from the elevated worker.
+function Request-Elevation([string]$Reason) {
+    if ($Flags.ContainsKey('no-elevate') -or $env:CI -or [Environment]::OSVersion.Platform -ne 'Win32NT' -or
+        (-not (Test-CanAsk) -and -not $Flags.ContainsKey('uac'))) { return }
+    if (-not $PSCommandPath) { throw 'Save AnsiBox to disk before requesting elevation.' }
+    Write-Step "Requesting Administrator access: $Reason"
+    $launch = @('-NoProfile')
+    if ((Get-ExecutionPolicy -Scope Process) -eq 'RemoteSigned') {
+        $launch += @('-ExecutionPolicy','RemoteSigned')
+    }
+    $launch += @('-File',$PSCommandPath) + $OriginalArguments + @('--no-elevate','--lab-home',$LabPath)
+    $server = $null
+    try {
+        if ($Events -or $JsonStatus) {
+            $id = 'ansibox-' + [guid]::NewGuid().ToString('N')
+            $server = [IO.Pipes.NamedPipeServerStream]::new($id, [IO.Pipes.PipeDirection]::In, 1,
+                [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous)
+            $connection = $server.WaitForConnectionAsync()
+            $launch += @('--relay',$id)
+        }
+        $quoted = foreach ($value in $launch) {
+            if ($value -match '["\r\n]') { throw 'Invalid character in elevation argument.' }
+            '"' + ($value -replace '(\\+)$','$1$1') + '"'
+        }
+        $options = @{
+            FilePath = (Get-Process -Id $PID).Path
+            ArgumentList = ($quoted -join ' ')
+            Verb = 'RunAs'
+            PassThru = $true
+        }
+        if ($server) { $options.WindowStyle = 'Hidden' }
+        try { $process = Start-Process @options }
+        catch { throw "Elevation cancelled or unavailable. $($_.Exception.Message)" }
+        if ($server) {
+            while (-not $connection.Wait(150)) {
+                if ($process.HasExited) { throw 'Elevated worker exited before connecting. Check PowerShell execution policy.' }
+            }
+            $reader = [IO.StreamReader]::new($server, [Text.Encoding]::UTF8)
+            while ($null -ne ($line = $reader.ReadLine())) { [Console]::WriteLine($line) }
+        }
+        $process.WaitForExit()
+        exit $process.ExitCode
+    } finally {
+        if ($server) { $server.Dispose() }
+    }
+}
+
+function Test-LabCapacity {
+    if ($env:OS -ne 'Windows_NT') { return }
+    $system = Get-CimInstance Win32_ComputerSystem
+    $available = [math]::Floor((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
+    $drive = (Get-Item -LiteralPath ([IO.Path]::GetPathRoot($LabPath))).PSDrive
+    $free = [math]::Floor($drive.Free / 1GB)
+    $cores = $system.NumberOfLogicalProcessors
+    Write-Step "Host: $cores logical CPUs, $available MB RAM available, $free GB free on $($drive.Name)"
+    if ($Command -eq 'doctor') { return }
+    $existing = @(Get-LabVms)
+    $missing = [math]::Max(0, $Nodes - $existing.Count)
+    $needed = $missing * $MemoryMB
+    foreach ($vm in $existing) {
+        if ($vm.State -eq 'Off') { $needed += $vm.MemoryStartup / 1MB }
+    }
+    if ($missing -and $Cpus -gt $cores) { throw "Requested $Cpus CPUs per VM, host has $cores." }
+    if ($needed -gt $available) { Write-Warn2 "Starting these VMs may require $needed MB RAM. Free memory before boot." }
+    if ($free -lt ($missing * $DiskGB)) { Write-Warn2 'Available space is below the maximum size of the new virtual disks.' }
+    if ($missing -and $free -lt 1) { throw 'Less than 1 GB available for new VMs.' }
+}
+
+function Invoke-Doctor {
+    if (-not (Test-HasHyperVAccess)) { Request-Elevation 'checking Hyper-V and the lab network' }
+    $checks = [ordered]@{
+        'Hyper-V access' = { if (-not (Test-HasHyperVAccess)) { throw 'Administrator or Hyper-V Administrators membership required.' } }
+        'Hyper-V' = { Assert-HyperV }
+        'Network and SSH tools' = { Test-Prerequisites }
+        'Image conversion' = {
+            if (-not (Get-Command qemu-img -ErrorAction SilentlyContinue) -and
+                -not (Test-Path "$env:ProgramFiles\qemu\qemu-img.exe") -and
+                -not (Get-Command winget -ErrorAction SilentlyContinue)) { throw 'Install QEMU or winget.' }
+        }
+        'Lab network' = {
+            if (-not (Test-HasHyperVAccess)) { throw 'Cannot inspect the network without Hyper-V access.' }
+            $nat = Get-CompatibleLabNat
+            if ($nat) { Write-Step "NAT '$($nat.Name)' covers $($nat.InternalIPInterfaceAddressPrefix)" }
+            $lab = Get-VM -ErrorAction Stop | Where-Object { Test-LabVmName $_.Name }
+            if (-not $lab) { Write-Step 'No VMs yet. Network will be created at start.' }
+            elseif (-not (Test-LabNetworkHealthy)) { throw 'Switch, gateway or NAT missing. Run start to repair.' }
+        }
+        'Resources' = { Test-LabCapacity }
+    }
+    $failed = 0
+    foreach ($check in $checks.GetEnumerator()) {
+        try { & $check.Value; Write-Ok "$($check.Key) OK" }
+        catch { $failed++; Write-Warn2 "$($check.Key): $($_.Exception.Message)" }
+    }
+    if ($failed) { throw "$failed diagnostic check(s) failed." }
+}
+
+function Invoke-NodeAction {
+    if (-not $Flags.ContainsKey('node')) { throw 'Specify --node control or --node node1.' }
+    $name = $Target
+    if ($name -notlike "$Prefix-*") { $name = "$Prefix-$Target" }
+    if (-not (Test-LabVmName $name)) { throw "Invalid VM name: $name" }
+    if ($Command -ne 'stop' -and (Test-Path -LiteralPath $PendingBuildFile)) { throw 'Finish provisioning with start first.' }
+    $vm = Get-VM -Name $name -ErrorAction Stop
+    switch ($Command) {
+        'start' {
+            if (-not (Test-LabNetworkHealthy)) {
+                Assert-Administrator 'repairing the network'
+                Initialize-LabNetwork
+            }
+            if ($vm.State -ne 'Running') { Start-VM -VM $vm }
+        }
+        'stop' { if ($vm.State -eq 'Running') { Stop-VM -VM $vm } }
+        'restart' {
+            if ($vm.State -ne 'Running') { throw "$name is not running." }
+            Stop-VM -VM $vm
+            Start-VM -VM $vm
+        }
+    }
+    Write-Ok "$name $Command completed"
+}
+
+function Invoke-LabCheckpoint {
+    $label = Get-Flag 'name' 'baseline'
+    if ($label -notmatch '^[a-z0-9_-]{1,48}$') { throw 'Use letters, digits, hyphens and underscores for the checkpoint name.' }
+    if (Test-Path -LiteralPath $PendingBuildFile) { throw 'Finish provisioning first.' }
+    $vms = @(Get-LabVms)
+    if (-not $vms) { throw 'No lab VMs found.' }
+    $snapshots = @{}
+    foreach ($vm in $vms) {
+        $matchesForVm = @(Get-VMSnapshot -VM $vm | Where-Object Name -eq $label)
+        if ($Command -eq 'snapshot' -and $matchesForVm.Count) { throw "$label already exists for $($vm.Name)." }
+        if ($Command -eq 'restore') {
+            if ($matchesForVm.Count -ne 1) { throw "Expected one checkpoint named $label for $($vm.Name)." }
+            $snapshots[$vm.Name] = $matchesForVm[0]
+        }
+    }
+    if ($Command -eq 'restore' -and -not $Force) {
+        if (-not (Test-CanAsk)) { throw 'Restore requires confirmation or --force.' }
+        if ((Read-Answer "Discard changes since $label on every VM in $Prefix? [y/N]") -notmatch '^(y|yes)$') { return }
+    }
+    foreach ($vm in $vms) {
+        Write-Step "$Command $label on $($vm.Name)"
+        if ($Command -eq 'snapshot') { Checkpoint-VM -VM $vm -SnapshotName $label }
+        else { Restore-VMSnapshot -VMSnapshot $snapshots[$vm.Name] -Confirm:$false }
+        Write-Ok "$($vm.Name) complete"
     }
 }
 
@@ -1749,16 +2086,39 @@ if ($Flags.ContainsKey('help')) {
     $Command = 'help'
 }
 
-if (@('start', 'stop', 'status', 'ssh', 'delete', 'help') -notcontains $Command) {
+if (@('start', 'stop', 'status', 'ssh', 'delete', 'help','doctor','snapshot','restore','restart','ping') -notcontains $Command) {
     throw "Unknown command '$Command'. Try: .\ansibox.ps1 help"
 }
 
+if ($Command -notin @('delete','help')) {
+    if ((Test-Path -LiteralPath $PendingBuildFile) -and $Command -ne 'start') {
+        Restore-BuildSettings (Read-PendingBuild) -Defaults
+    } elseif ((Test-Path -LiteralPath $ProfileFile) -and -not (Test-Path -LiteralPath $PendingBuildFile)) {
+        Restore-BuildSettings (Read-PendingBuild $ProfileFile) -Defaults
+    }
+}
+if ($Command -eq 'doctor') { Invoke-Doctor; return }
+if ($Command -eq 'start' -and $Flags.ContainsKey('node') -and $Flags.ContainsKey('nodes')) {
+    throw 'Use --node for one existing VM or --nodes for a lab build.'
+}
+if ($Command -eq 'ping') {
+    if (Test-Path -LiteralPath $PendingBuildFile) {
+        throw "Provisioning is pending for '$Prefix'. Finish start before running Ansible ping."
+    }
+    if (-not (Test-Path -LiteralPath $KeyPath -PathType Leaf)) {
+        throw "Lab key missing for '$Prefix'. Check LAB_HOME or run start first."
+    }
+    $result = Invoke-Remote "$Subnet.2" 'cd ~/lab && ansible all -m ping'
+    foreach ($line in $result.Output) { Write-Step $line }
+    if ($result.ExitCode) { throw "Ansible ping failed (exit $($result.ExitCode))." }
+    return
+}
 # 'help' works anywhere. Every other command asks only for the rights it really needs:
 #   ssh              nothing: plain SSH to a fixed IP, no Hyper-V call at all
 #   status, stop     permission to manage VMs: Administrator OR the 'Hyper-V Administrators' group
 #   start            the same to resume; Administrator is asked later, only if the lab network
 #                    has to be recreated (Invoke-Start) or a lab has to be built (Invoke-Up)
-#   delete           Administrator: it removes the virtual switch and the NAT network
+#   delete           Administrator: it removes the virtual switch and any dedicated NAT
 switch ($Command) {
     'help'   { }
     'ssh'    { }
@@ -1766,6 +2126,16 @@ switch ($Command) {
     default  { Assert-HyperVAccess; Assert-HyperV }      # start, status, stop
 }
 
+if ($Command -in @('snapshot','restore')) {
+    Invoke-WithProvisioningLock { Invoke-LabCheckpoint }
+    if ($Events) { Invoke-Status }
+    return
+}
+if ($Command -in @('start','stop','restart') -and ($Flags.ContainsKey('node') -or $Command -eq 'restart')) {
+    Invoke-WithProvisioningLock { Invoke-NodeAction }
+    if ($Events) { Invoke-Status }
+    return
+}
 switch ($Command) {
     'start'  {
         if (Test-IsAdministrator) { Invoke-WithProvisioningLock { Invoke-StartCmd } }
@@ -1778,3 +2148,5 @@ switch ($Command) {
     'help'   { Show-Help $HelpTopic }
     default  { throw "Unknown command '$Command'. Try: .\ansibox.ps1 help" }
 }
+
+if ($Events -and $Command -in @('start','stop')) { Invoke-Status }

@@ -1,12 +1,14 @@
 # AnsiBox
 
-**One-command Ansible home lab on Hyper-V: a "minikube" for Ansible.**
+**Build an Ansible lab on Windows with one command.**
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)
 ![PowerShell 5.1+](https://img.shields.io/badge/PowerShell-5.1%2B-blue.svg)
 ![Platform: Windows + Hyper-V](https://img.shields.io/badge/platform-Windows%20%2B%20Hyper--V-0078D4.svg)
 
-AnsiBox builds a small lab on your Windows machine: one **control node** with Ansible preinstalled, plus as many **worker nodes** as you want. Pick **Debian 13** or **AlmaLinux 9** (a free RHEL clone); every VM is created from the official cloud image of that OS. The CLI deliberately mirrors minikube (`start`, `stop`, `status`, `ssh`, `delete`, and familiar flags such as `--nodes`, `--cpus`, `--memory`, `--disk-size`).
+AnsiBox creates a **control node** with Ansible preinstalled and **worker nodes** on Hyper-V. Choose Debian 13 or AlmaLinux 9, then manage the lab from the [Windows dashboard](#windows-dashboard) or the [PowerShell CLI](#quick-start).
+
+![AnsiBox dashboard showing the controller and two workers running, with IP addresses, CPU, RAM and available shortcuts](docs/images/dashboard.png)
 
 ```powershell
 .\ansibox.ps1 start
@@ -17,6 +19,7 @@ cd ~/lab && ansible all -m ping
 
 ## Contents
 
+- [Windows dashboard](#windows-dashboard)
 - [Why AnsiBox](#why-ansibox)
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
@@ -33,7 +36,80 @@ cd ~/lab && ansible all -m ping
 - [Troubleshooting](#troubleshooting)
 - [Cleaning up](#cleaning-up)
 - [Security notes](#security-notes)
+- [Building and signing](#building-and-signing)
 - [License](#license)
+
+## Windows dashboard
+
+Run `.\ansibox.exe` without arguments in Windows Terminal. You can [build it locally](#building-and-signing) or [use a signed release](#launch-from-a-release) when available. The Rust/Ratatui dashboard includes the PowerShell engine and shares profiles, disks and flags with the standalone script.
+
+For your first lab, open PowerShell as Administrator, press **N**, choose a template with **←** or **→**, then press **Enter**. The dashboard shows one progress bar during setup. Press **L** to inspect the output while it runs.
+
+![Debian image downloading at 94 percent with a single progress bar and the Logs shortcut](docs/images/download.png)
+
+<details>
+<summary>Keyboard help, confirmation and compact layout</summary>
+
+Press **?** to see all shortcuts. Press **?** again or **Esc** to close help.
+
+![Keyboard shortcuts grouped by lab, node, tools, destructive actions and log navigation](docs/images/keyboard-help.png)
+
+Deleting a lab or restoring the baseline requires **Y**. Press **Enter**, **N** or **Esc** to cancel.
+
+![Delete confirmation for the lab and its three VMs, with No as the default](docs/images/confirm-delete.png)
+
+The dashboard needs at least **60 × 16** terminal cells. As the window narrows, CPU and RAM disappear first, then IP.
+
+![Compact dashboard at 60 by 16 with the three VM names and their states](docs/images/compact.png)
+
+</details>
+
+<details>
+<summary>NAT conflicts, SSH timeouts and the Logs view</summary>
+
+If another NAT covers a different subnet, review [sharing WinNAT](#sharing-winnat-across-two-internal-switches) before resuming setup with **S**.
+
+![Provisioning paused because vm-wsl-nat needs to cover both subnets](docs/images/nat-conflict.png)
+
+A running VM may still be booting. If SSH times out, wait about 30 seconds and press **I** to retry Ansible ping.
+
+![SSH timeout with a prompt to wait for the VMs to boot and retry](docs/images/ssh-timeout.png)
+
+Press **L** for the last 1,000 log entries. Repeated progress updates collapse into one entry. Scroll with **↑** and **↓**, page with **PgUp** and **PgDn**, or jump to the top or bottom with **g** or **G**. Press **Esc** to return.
+
+![Logs showing network checks, image conversion and a failed Ansible ping with the underlying SSH timeout](docs/images/logs.png)
+
+</details>
+
+### Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| P | Enter a profile name. The default is `lab`. |
+| N | Choose a template with Left or Right, then press Enter to create the lab. |
+| S / X | Start or resume the lab / stop the lab. |
+| R / D | Refresh VM status / run diagnostics. |
+| Up, Down, Enter | Select a VM and open SSH. Exit SSH to return. |
+| A / Z / B | Start, stop or restart the selected VM. |
+| I / L | Run Ansible ping / open Logs. |
+| K / U | Create the `baseline` checkpoint on every VM / restore it after confirmation. |
+| Delete | Delete the current lab after confirmation. |
+| ? | Show or hide all shortcuts. |
+| Esc / Q | Back / quit when idle. |
+
+The dashboard checks [permissions](#permissions) at startup. Administrators and members of **Hyper-V Administrators** see the VM list automatically. A banner explains missing access and dimmed shortcuts are disabled. **D** still runs Doctor and can prompt for elevation. To create or delete a lab, or resume interrupted setup, launch the dashboard as Administrator.
+
+When Windows prompts for elevation, the worker uses the original lab directory, profile and arguments. The administrator must have access to that directory. The executable runs its embedded script with process-scoped `RemoteSigned`. Managed Windows policies take precedence.
+
+### Launch from a release
+
+Once a publicly signed release is available, download `ansibox.exe` from [Releases](https://github.com/sicksociety/ansibox/releases) and inspect its publisher with `Get-AuthenticodeSignature .\ansibox.exe`. For a one-command launch from the latest stable release, use the following only if you trust the repository and its release process.
+
+```powershell
+irm https://github.com/sicksociety/ansibox/releases/latest/download/run.ps1 | iex
+```
+
+This command executes the remote launcher immediately. The release launcher checks the executable's SHA-256, Windows signature and publisher thumbprint before each run. It caches each version under `%LOCALAPPDATA%\AnsiBox`. A new launch resolves the latest stable release again. The repository copy of `run.ps1` is a packaging template. The release job fills in its version, hash and publisher.
 
 ## Why AnsiBox
 
@@ -43,14 +119,14 @@ Learning Ansible needs a few Linux machines you can break and rebuild freely. Se
 - **Two operating systems.** Debian 13 (apt) or AlmaLinux 9 (dnf, SELinux), so you can practice on both Linux families.
 - **Tiny disk footprint.** Every VM is a Hyper-V differencing disk on one shared, read-only base image, so extra nodes cost almost no disk space.
 - **Fixed IPs.** Static addressing via cloud-init network-config, so your inventory never changes between restarts.
-- **Self-contained networking.** Creates its own internal Hyper-V switch and NAT. VMs get internet access and your existing network settings are not touched.
+- **Internal networking.** AnsiBox creates a Hyper-V switch and reuses a compatible NAT or creates one if none exists.
 - **Ready-to-use Ansible.** The control node gets an inventory, an `ansible.cfg`, an SSH key and a smoke-test playbook.
 - **Verified download.** The base image is checked against the distribution's published checksums.
 - **minikube-style CLI.** `--nodes 3` and `--nodes=3` both work; `up` and `destroy` still work as aliases for `start` and `delete`.
 
 ## How it works
 
-The big picture: AnsiBox is one PowerShell script that drives Hyper-V on your PC. It creates a private network, boots a few VMs from a cloud image, and gives the first one everything it needs to manage the others.
+The dashboard and CLI share a PowerShell engine that manages Hyper-V on your PC. It creates a private network, boots a few VMs from a cloud image, and gives the first one everything it needs to manage the others.
 
 ```
  Your Windows PC (Hyper-V)
@@ -80,7 +156,7 @@ Each piece exists for a reason:
 | Requirement             | Notes                                                                                                                                                               |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Windows with Hyper-V    | Pro, Enterprise or Education. Enable with `Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All`, then reboot.                                  |
-| PowerShell 5.1 or newer | Run from an **elevated (Administrator)** prompt to create or delete a lab. AnsiBox checks this itself and tells you how to relaunch if you forget.                  |
+| PowerShell 5.1 or newer | Interactive sessions request UAC when required. For unattended provisioning, run elevated.                  |
 | NetNat cmdlets          | `New-NetNat` must be available (needed for the lab's internet access).                                                                                              |
 | Windows OpenSSH Client  | `ssh`, `scp` and `ssh-keygen` (Settings > Optional features).                                                                                                       |
 | `curl.exe`              | Ships with current Windows 10/11.                                                                                                                                   |
@@ -89,7 +165,7 @@ Each piece exists for a reason:
 
 ## Quick start
 
-Open **Windows PowerShell** (`powershell.exe`) as Administrator and change to the AnsiBox folder. In Windows PowerShell 5.1, this command shows version `5.1` and edition `Desktop`.
+Open **Windows PowerShell** (`powershell.exe`) and change to the AnsiBox folder. In Windows PowerShell 5.1, this command shows version `5.1` and edition `Desktop`.
 
 ```powershell
 $PSVersionTable | Select-Object PSVersion, PSEdition
@@ -129,7 +205,7 @@ If the script is still blocked, run `Get-ExecutionPolicy -List` and check the re
 
 ### How long does the first start take?
 
-The first `start` is dominated by the image download, so it depends mostly on your internet speed (then conversion, first boot and package installs). As a reference point, a full first run took about **8 minutes on a 30 Mbit/s connection**. The image is cached afterwards, so later starts are much faster.
+The first `start` is dominated by the image download, so it depends mostly on your internet speed (then conversion, first boot and package installs). As a reference point, a full first run took about **8 minutes on a 30 Mbit/s connection**. The dashboard shows a percentage when the mirror provides the image size and downloaded MiB otherwise. AnsiBox retries transient failures up to twice. Repeating `start` resumes a partial image when the mirror supports range requests. AnsiBox checks the distribution checksum before converting the image. The image is cached afterwards, so later starts are much faster.
 
 ## Commands
 
@@ -139,10 +215,30 @@ The first `start` is dominated by the image download, so it depends mostly on yo
 | `stop`   | Gracefully shuts down all running lab VMs. Disks and data are kept.                |
 | `status` | Shows each VM's name, state, OS, IP, CPU count and memory.                         |
 | `ssh`    | Connects to a node over SSH (default: `control`).                                  |
-| `delete` | Removes the lab's VMs, disks, switch and NAT.                                      |
+| `delete` | Removes the lab's VMs, disks, switch and dedicated NAT. Keeps shared NATs. |
 | `help`   | Prints usage (also `-h` / `--help`). `help <command>` shows one command in detail. |
 
 `start` and `delete` print the total time they took.
+
+### Dashboard commands and automation
+
+```powershell
+.\ansibox.exe doctor
+.\ansibox.exe start --template small --profile study
+.\ansibox.exe status --profile study --json
+.\ansibox.exe ping --profile study
+.\ansibox.exe restart --profile study --node node1
+.\ansibox.exe snapshot --profile study --name before-role
+.\ansibox.exe restore --profile study --name before-role
+.\ansibox.exe --version
+```
+
+- `small` provisions two Debian VMs with one CPU and 1 GB each. `standard` provisions three Debian VMs with two CPUs and 1 GB each. `enterprise` provisions four AlmaLinux VMs with two CPUs and 2 GB each. Explicit flags override template defaults.
+- `doctor` requests elevation when needed to check Hyper-V access, tools, networking and host capacity. Use `doctor --no-elevate` to diagnose the current account. Provisioning checks available RAM and disk space before creating VMs.
+- `start`, `stop` and `restart` accept `--node control` or `--node node1` for an existing VM. Restart uses a guest shutdown followed by power-on.
+- `snapshot` and `restore` default to `baseline`. Restore discards later VM changes and asks for confirmation. Use `--force` for unattended restore. AnsiBox checks all VMs before proceeding, then processes them sequentially. If Hyper-V fails partway through, inspect the completed VMs before retrying. Checkpoints cover VM state only. Host files and network settings are separate.
+- `status --json` returns one object with `profile`, `subnet`, `pending` and `nodes`. Use `--events` for newline-delimited JSON on stdout during provisioning or management. Each event has a `type`, a `message` and optional `data`. Errors return exit code 1.
+- `--no-elevate` disables UAC prompts. CI, redirected input and structured output suppress automatic prompts. The dashboard passes `--uac` for background commands and skips the initial status check when the account lacks Hyper-V access.
 
 ### `start`
 
@@ -162,7 +258,7 @@ The first `start` is dominated by the image download, so it depends mostly on yo
 - **Lab exists, no `--nodes` flag** -> just powers the VMs on (and recreates the switch/NAT if the host lost them, e.g. after a reboot). Files in `~/lab` on the control node are left alone.
 - **Lab exists, `--nodes` passed** -> re-runs the build: existing VMs are kept and missing nodes are added (nodes are never removed). If you edited `inventory.ini`, `ansible.cfg` or `site.yml` in `~/lab`, **your files are kept**; when AnsiBox's generated version differs, it is saved next to yours as `<name>.new`.
 
-When `start` is about to create a new lab, it asks which OS to use (see [Choosing an OS](#choosing-an-os)). When it is about to create VMs, it also asks whether they should use **static** memory (fixed RAM, the default) or **dynamic** memory. Press Enter for the default, or pass `--distro` / `--memory-mode` to skip the questions. Both questions are skipped when there is no console to answer them (for example in CI), and the defaults are used. Neither is asked when `start` retries provisioning or powers on an existing lab.
+When `start` is about to create a new lab, it asks which OS to use (see [Choosing an OS](#choosing-an-os)). When creating VMs without a saved memory preference, it also asks whether they should use **static** memory (fixed RAM, the default) or **dynamic** memory. Press Enter for the default, or pass `--distro` / `--memory-mode` to skip the questions. Both questions are skipped when there is no console to answer them (for example in CI), and the defaults are used. Neither is asked when `start` retries provisioning or powers on an existing lab.
 
 During provisioning, `start` waits for SSH and cloud-init, checks Python on the workers and Ansible on the control node, and installs the lab files. It reports cloud-init warnings by node. If a required step fails, `start` exits with code 1 and reports where to look.
 
@@ -242,7 +338,7 @@ Sizes follow minikube: `<number>[b|k|m|g]` with an optional trailing `b`. A bare
 - **static** (default): every VM gets exactly `--memory` MB.
 - **dynamic**: each VM starts at `--memory` MB, and Hyper-V may shrink it to 512 MB or grow it up to twice `--memory` (at most 16384 MB).
 
-Without `--memory-mode`, `start` asks when it is about to create VMs; pressing Enter keeps static. Hyper-V has no host-wide dynamic-memory setting, so nothing is saved: each run starts from the default again.
+Press Enter for static memory on first creation. Additional VMs inherit the saved preference unless you supply `--memory-mode`.
 
 Dynamic memory only grows if the guest supports Hyper-V memory ballooning. Inside a VM, `lsmod | grep hv_balloon` shows whether the driver is loaded. If a VM never gets more memory, use static. You can check what a VM uses with `Get-VMMemory -VMName lab-control`.
 
@@ -253,7 +349,7 @@ Dynamic memory only grows if the guest supports Hyper-V memory ballooning. Insid
 
 ## Networking
 
-AnsiBox creates an **internal** Hyper-V switch named `<profile>-net` (default `lab-net`) and a NAT named `<profile>-nat`. Addresses are fixed:
+AnsiBox creates an **internal** Hyper-V switch named `<profile>-net` (default `lab-net`). It reuses an active WinNAT prefix that contains the lab's entire /24, or creates `<profile>-nat` if there is no NAT. Addresses are fixed:
 
 | Address       | Role                                                |
 | ------------- | --------------------------------------------------- |
@@ -265,9 +361,21 @@ AnsiBox creates an **internal** Hyper-V switch named `<profile>-net` (default `l
 
 Each VM gets a static MAC (`00:15:5D:10:0A:xx`) so cloud-init can match the right NIC and apply the static config. There is no DHCP on the lab network.
 
-**Limitations**
+### Sharing WinNAT across two internal switches
 
-- Windows supports only **one NAT network per host**. If another NAT already exists, AnsiBox stops and tells you how to remove or reuse it.
+Windows supports one WinNAT prefix per host. A wider prefix can cover separate /24 networks. For example, `172.16.0.0/19` includes both `172.16.10.0/24` and `172.16.20.0/24`. Each switch keeps its own gateway, subnet mask and guest addresses. Traffic between switches depends on host routing and firewall rules. [Microsoft WinNAT guidance](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/setup-nat-network)
+
+To expand an existing /24, run the migration in Administrator PowerShell. Substitute the name shown by `Get-NetNat`. The first command previews the change. The second prompts for confirmation because replacing the NAT interrupts active connections.
+
+```powershell
+.\scripts\Expand-LabNat.ps1 -Name vm-wsl-nat -LabSubnet 172.16.10.0/24 -WhatIf
+.\scripts\Expand-LabNat.ps1 -Name vm-wsl-nat -LabSubnet 172.16.10.0/24
+.\ansibox.ps1 start --profile lab
+```
+
+The migration chooses the smallest common prefix for two private /24s within a /16. It checks for conflicting routes, static mappings and custom routing settings. It saves the original NAT configuration under `%ProgramData%` and attempts to restore it if replacement fails. Repeating the command when the lab is already covered leaves the NAT in place. The release package includes `Expand-LabNat.ps1` beside the executable.
+
+- Both `doctor` and `start` check NAT compatibility. A conflicting prefix stops provisioning before the image download. The dashboard uses the expanded NAT automatically on retry. Deleting a lab retains the shared NAT.
 - If the chosen subnet is already in use by another interface on your PC, AnsiBox refuses to continue. Pick another with `--subnet`.
 
 ## What gets built
@@ -298,6 +406,7 @@ ansible-lab\
   images\       cached OS images (qcow2) + the converted base VHDX of each OS
   vms\          one folder per VM (differencing disk, seed ISO)
   lab.distro    which OS this lab was built with (removed by delete)
+  lab.profile.json  completed build settings, including subnet and memory mode
   lab.pending.json  settings for an interrupted build (removed on success or delete)
   lab_key       private SSH key for the lab (lab_key.pub = public key)
   known_hosts
@@ -313,14 +422,16 @@ ssh -i "$env:USERPROFILE\ansible-lab\lab_key" ansible@172.16.10.2
 
 ## Permissions
 
-AnsiBox only asks for Administrator rights where they are really needed:
+After a successful build the profile stores the OS, VM defaults, subnet and DNS. Reuse `--profile` for status, SSH and expansion. Older labs still use the original defaults and distro marker. For an older lab on a custom subnet, supply that subnet explicitly until a successful build saves it. Deleting a lab clears its profile.
+
+AnsiBox checks permissions for each operation.
 
 | Command                                                     | Needs                                                                  |
 | ----------------------------------------------------------- | ---------------------------------------------------------------------- |
 | `help`, `ssh`                                               | Nothing special.                                                       |
 | `status`, `stop`, `start` (resume)                          | Administrator **or** membership of the `Hyper-V Administrators` group. |
 | `start` (new lab, `--nodes`, or repairing the host network) | Administrator: it creates the virtual switch, NAT and host IP address. |
-| `delete`                                                    | Administrator: it removes the virtual switch and NAT network.          |
+| `delete`                                                    | Administrator to remove the virtual switch and any dedicated NAT. |
 
 To use `status`, `stop`, `start` and `ssh` day to day without elevation, run this once in an elevated PowerShell, then sign out and back in:
 
@@ -336,7 +447,7 @@ On a healthy machine these checks take about a second or two. The slower Windows
 
 | Check                                                              | If it fails                                                                                                   |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| Running as **Administrator** (where required)                      | Explains how to reopen PowerShell as admin and re-run the same command.                                       |
+| Running as **Administrator** (where required)                      | Requests elevation interactively or prints instructions when prompts are disabled.                                       |
 | **Hyper-V is enabled** (and the Windows edition supports it)       | Gives the exact `Enable-WindowsOptionalFeature` command, or says plainly that Windows Home can't run Hyper-V. |
 | **Restart pending** after enabling Hyper-V                         | Tells you to reboot.                                                                                          |
 | **Hypervisor is actually running**                                 | Points to a reboot, the `hypervisorlaunchtype` boot setting and BIOS/UEFI virtualization.                     |
@@ -362,7 +473,7 @@ X AnsiBox must be run as Administrator (creating VMs, virtual switches and NAT r
 | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Hyper-V is not enabled on this PC`                       | Run `Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -All`, reboot, and re-run.                                                    |
 | `Hyper-V is installed, but the hypervisor is not running` | Reboot; then check `bcdedit /enum` for `hypervisorlaunchtype Auto` and that virtualization is on in BIOS/UEFI.                                              |
-| `Another NAT already exists`                              | Windows allows one NAT. Remove it with `Remove-NetNat -Name '<name>'`, or reuse it via a matching `--subnet`/`--profile`.                                   |
+| `Another NAT already exists`                              | Check `Get-NetNat` and review [sharing WinNAT](#sharing-winnat-across-two-internal-switches). |
 | `Subnet ... is already in use`                            | Choose a different `--subnet`.                                                                                                                              |
 | `Timed out waiting for SSH`                               | First boot can take 1-3 minutes (more on slow disks or networks). Check the VM console in Hyper-V Manager, and confirm the host adapter has the gateway IP. |
 | `checking for ansible failed` or `checking for python3 failed` | Check `sudo cloud-init status --long` on the named VM. After fixing the guest, rerun `start` for the same profile. |
@@ -376,11 +487,11 @@ X AnsiBox must be run as Administrator (creating VMs, virtual switches and NAT r
 ## Cleaning up
 
 ```powershell
-.\ansibox.ps1 delete --force            # remove VMs, disks, switch and NAT; keep cached images + keys
-.\ansibox.ps1 delete --purge --force    # remove everything, including the cached images and keys
+.\ansibox.ps1 delete --force            # remove the lab and keep cached images and keys
+.\ansibox.ps1 delete --purge --force    # also remove cached images and keys
 ```
 
-Keeping the cached images makes the next `start` much faster.
+Both commands preserve shared NATs. Keeping the cached images makes the next `start` much faster.
 
 ## Security notes
 
@@ -388,6 +499,25 @@ Keeping the cached images makes the next `start` much faster.
 - VMs sit behind NAT on an internal switch and are not reachable from your LAN.
 - Secure Boot is disabled on the VMs so the cloud image boots reliably.
 
+## Building and signing
+
+On Windows x64 with Rust and the Visual Studio C++ build tools, run these from the repository root.
+
+```powershell
+cargo test --locked
+cargo build --release --locked
+.\tests\provisioning.ps1
+.\tests\network.ps1
+.\tests\launcher.ps1
+.\scripts\package.ps1 -Development
+```
+
+After `cargo build --release --locked`, run `.\target\release\ansibox.exe` to open the dashboard. Packaging is optional.
+
+Development packaging creates a temporary self-signed code-signing certificate in the current user's personal store, embeds the signed engine, signs the executable and launcher, writes checksums under `dist`, then removes the certificate and private key. Run the development executable directly. Windows reports an untrusted root for this self-signed build, so the public launcher rejects it.
+
+The Windows workflow tests pushes and pull requests. A version tag matching Cargo.toml (for example `v2.1.0`) triggers release packaging. Configure the GitHub `release` environment with `ANSIBOX_PFX` (base64-encoded code-signing PFX) and `ANSIBOX_PASSWORD`. The release requires a trusted certificate with an accessible private key and a successful timestamp. The workflow publishes the executable, standalone script, launcher and SHA-256 checksums. Hardware-backed signing services require a provider-specific signing step.
+
 ## License
 
-AnsiBox is released under the [MIT License](LICENSE). You are free to use, copy, modify and share it, as long as the copyright notice and license text are kept.
+AnsiBox is released under the [MIT License](https://opensource.org/license/mit). You are free to use, copy, modify and share it, as long as the copyright notice and license text are kept.
