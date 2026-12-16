@@ -26,7 +26,15 @@ jobs:
       - name: Check Windows packaging and product metadata
         if: github.ref_type != 'tag'
         shell: powershell
-        run: ./scripts/package.ps1 -Unsigned
+        run: |
+          ./scripts/package.ps1 -Unsigned
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'Cannot inspect Windows executable dependencies.' }
+          $imports = & $dumpbin /dependents dist/unsigned/ansibox.exe
+          if ($LASTEXITCODE -or ($imports -match 'VCRUNTIME\d+.*\.dll')) {
+              throw 'The Windows build must run without a separately installed VC++ runtime.'
+          }
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test

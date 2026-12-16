@@ -110,7 +110,8 @@ When Windows prompts for elevation, the worker uses the original lab directory, 
 
 1. Download `ansibox.exe` and `SHA256SUMS` from [v2.1.0](https://github.com/sicksociety/ansibox/releases/tag/v2.1.0) into the same directory. The other scripts are optional.
 2. [Check the executable's SHA-256 digest](CODE_SIGNING.md#verify-a-download). A match confirms consistency with the published checksums. It cannot authenticate the publisher.
-3. If you trust the source and your organization allows unsigned software, open PowerShell in the download directory and run the command below. Windows may display an unknown publisher warning or block the file.
+3. The published v2.1.0 executable requires the [Microsoft Visual C++ v14 Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). If Windows reports a missing `VCRUNTIME140.dll`, install the x64 package from Microsoft or use the [standalone PowerShell script](#quick-start).
+4. If you trust the source and your organization allows unsigned software, open PowerShell in the download directory and run the command below. Windows may display an unknown publisher warning or block the file.
 
 ```powershell
 .\ansibox.exe
@@ -163,6 +164,7 @@ Each piece exists for a reason:
 | Requirement             | Notes                                                                                                                                                               |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Windows with Hyper-V    | Pro, Enterprise or Education. Enable with `Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All`, then reboot.                                  |
+| Published v2.1.0 executable | [Visual C++ v14 Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist?view=msvc-170). The standalone PowerShell script does not require it. |
 | PowerShell 5.1 or newer | Interactive sessions request UAC when required. For unattended provisioning, run elevated.                  |
 | NetNat cmdlets          | `New-NetNat` must be available (needed for the lab's internet access).                                                                                              |
 | Windows OpenSSH Client  | `ssh`, `scp` and `ssh-keygen` (Settings > Optional features).                                                                                                       |
@@ -520,7 +522,7 @@ cargo build --release --locked
 .\tests\launcher.ps1
 ```
 
-After `cargo build --release --locked`, run `.\target\release\ansibox.exe` to open the dashboard. Packaging is optional.
+After `cargo build --release --locked`, run `.\target\release\ansibox.exe` to open the dashboard. Builds from the current branch link the C runtime statically for Windows x64 MSVC. The published v2.1.0 binary predates that change. Packaging is optional.
 
 - `.\scripts\package.ps1 -Unsigned` writes the executable, standalone engine, migration helper, license and checksums to `dist\unsigned`. It verifies the Windows product name, file version and product version before packaging.
 - `.\scripts\package.ps1 -Development` creates a temporary self-signed certificate in the current user's personal store, embeds the signed engine, signs the executable and launcher, writes checksums under `dist`, then removes the certificate and private key. The public launcher rejects this self-signed build.
